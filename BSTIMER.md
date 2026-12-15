@@ -25,7 +25,7 @@ bsTimer is csTimer with a few changes that are useful when you host it yourself 
 
 ### On the web
 
-Nothing syncs until the user opens Export and chooses "Show my sync code" (creates a code, uploads everything, and starts automatic sync), "Use a code from another device", "Sign in with WCA", "Sign in with Google" or "Sign in with Apple" (after signing in to that account in the Export dialog). Only sessions and solves sync by default; "Also sync settings" adds settings, but display and input settings always stay per device.
+Nothing syncs until the user opens Export and chooses "Show my sync code" (creates a code and uploads everything), "Use a code from another device", "Sign in with WCA", "Sign in with Google" or "Sign in with Apple" (after signing in to that account in the Export dialog). After that the website syncs with the server when the user presses "Sync now", like csTimer's own export; there is no automatic sync on the website, unless the account is linked through the iOS app (see below). Only sessions and solves sync by default; "Also sync settings" adds settings, but display and input settings always stay per device.
 
 Typed-ID saves ("upload to server" with an ID you choose, via `userdata2.php`) are separate from sync: what you upload is what you download, and every save is kept as history.
 
@@ -33,13 +33,15 @@ Typed-ID saves ("upload to server" with an ID you choose, via `userdata2.php`) a
 
 Sync merges rather than overwrites. Each session gets a permanent id stored in csTimer's session data; solves are matched by time stamp, time and scramble. Untouched default sessions (empty, numbered, no options) are not uploaded.
 
-If the device's data was replaced by an import of a csTimer file, sync asks whether to combine, replace the synced copy, or pause. If a sync would delete solves (more than 10, or 5%) or sessions, it asks first; declining pauses automatic sync until "Sync now". Before applying anything, the device keeps a local backup (the last 5, under "Local backups…").
+If the device's data was replaced by an import of a csTimer file, sync asks whether to combine, replace the synced copy, or pause. If a sync would delete solves (more than 10, or 5%) or sessions, it asks first; declining pauses automatic sync until "Sync now". A sync requested while another runs ("Sync now", for instance) runs right after it. Before applying anything, the device keeps a local backup (the last 5, under "Local backups…").
 
 ### In the iOS app
 
-In bsTimer mode the app syncs to the user's iCloud automatically, with no sign-in. It also keeps a copy on the sync server, whose code is stored in iCloud key-value storage, so other Apple devices and reinstalls use the same code. "Show my sync code (for the website)" shows that code so the website can join. The page talks to the app through `webkit.messageHandlers.bsCloud` (see `syncicloud.js`). In csTimer.net mode (chosen in the iOS Settings app) none of this runs.
+In bsTimer mode the app syncs to the user's iCloud automatically, with no sign-in, and does not use the sync server on its own. "Show my sync code (for the website)" uses the code kept in iCloud key-value storage if another Apple device or an earlier install made one, otherwise creates one and stores it there; it then uploads, so the website can join with that code. After that the app syncs with the server on "Sync now" (iCloud stays automatic). The page talks to the app through `webkit.messageHandlers.bsCloud` (see `syncicloud.js`). In csTimer.net mode (chosen in the iOS Settings app) none of this runs.
 
-"Sign in with Apple (to use the website)" links the Apple ID to the app's synced data, so signing in with Apple on the website reaches it without a code. If that Apple ID already has synced data from the website, the app offers to combine them.
+"Sign in with Apple (to use the website)" links the Apple ID to the app's synced data, so signing in with Apple on the website reaches it without a code. If that Apple ID already has synced data from the website, the app offers to combine them. A linked account syncs with the server automatically, on all its devices and on the website: the server says so (`linked` in its replies), and a device that has a code but doesn't know yet asks at most once an hour with a small `linked` request (when the page opens or comes back). Signing in with Apple on the website alone does not link; that stays manual.
+
+Which backends sync automatically is decided in `src/js/bstimer/syncpolicy.js`.
 
 ### Server history
 

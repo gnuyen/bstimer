@@ -232,6 +232,51 @@ function bstimer_sync_newest_manifest(PDO $db, array $t, string $space): ?string
 	return ($m === false) ? null : (string)$m;
 }
 
+// Whether the account syncs with the server automatically: linked through the iOS app's Sign in
+// with Apple. Marked by a keys row of kind 'app'; accounts linked before that existed have an
+// Apple grant stored for the app's bundle id.
+function bstimer_sync_linked(PDO $db, array $t, string $space, string $appAudience): bool
+{
+	if ($appAudience === '') {
+		return false;
+	}
+	$stmt = $db->prepare("SELECT 1 FROM " . $t['keys'] . " WHERE space_id = ? AND kind = 'app'");
+	$stmt->execute([$space]);
+	if ($stmt->fetchColumn() !== false) {
+		return true;
+	}
+	$stmt = $db->prepare("SELECT 1 FROM " . $t['apple'] . " WHERE space_id = ? AND client_id = ?");
+	$stmt->execute([$space, $appAudience]);
+	return $stmt->fetchColumn() !== false;
+}
+
+function bstimer_sync_mark_linked(PDO $db, array $t, string $space, int $now): void
+{
+	$keyHash = bstimer_sync_key_hash('app', $space);
+	$stmt = $db->prepare("SELECT 1 FROM " . $t['keys'] . " WHERE key_hash = ?");
+	$stmt->execute([$keyHash]);
+	if ($stmt->fetchColumn() === false) {
+		try {
+			$db->prepare("INSERT INTO " . $t['keys'] . " (key_hash, space_id, kind, created) VALUES (?, ?, ?, ?)")
+				->execute([$keyHash, $space, 'app', $now]);
+		} catch (PDOException $e) {
+			// a simultaneous sign-in stored the same row first: it is linked either way
+		}
+	}
+}
+
+// A successful sign-in reply, with 'linked' added for the account it signed into.
+function bstimer_sync_login_linked(PDO $db, array $t, string $reply, string $appAudience): string
+{
+	$r = json_decode($reply, true);
+	if (!is_array($r) || ($r['retcode'] ?? null) !== 0 || !isset($r['session'])) {
+		return $reply;
+	}
+	$space = bstimer_sync_lookup_space($db, $t, bstimer_sync_key_hash('session', (string)$r['session']));
+	$r['linked'] = $space !== null && bstimer_sync_linked($db, $t, $space, $appAudience);
+	return json_encode($r);
+}
+
 function bstimer_sync_manifest_hashes(PDO $db, array $t, string $space, int $version): array
 {
 	$stmt = $db->prepare("SELECT manifest FROM " . $t['versions'] . " WHERE space_id = ? AND version = ?");
@@ -590,13 +635,14 @@ function bstimer_sync(array $post, PDO $db, array $opts = [], ?int $now = null):
 	$spaceFull = '{"retcode":413,"reason":"space full"}';
 	$sessionDays = (int)($opts['session_days'] ?? 180);
 	$client = (string)($opts['client'] ?? '');
+	$appAudience = (string)($opts['apple_app_audience'] ?? '');
 	$limits = (array)($opts['rate_limits'] ?? []) + ['create' => [20, 3600], 'login' => [60, 3600], 'write' => [1200, 3600]];
 
 	try {
 		bstimer_sync_ensure_schema($db, $prefix);
 		$t = bstimer_sync_tables($db, $prefix);
 		$action = (string)($post['action'] ?? '');
-		if (!in_array($action, ['create', 'head', 'get_slices', 'missing', 'put', 'versions', 'restore', 'login_wca', 'login_google', 'login_apple', 'logout', 'upload_slices', 'add_code', 'delete_space'], true)) {
+		if (!in_array($action, ['create', 'head', 'linked', 'get_slices', 'missing', 'put', 'versions', 'restore', 'login_wca', 'login_google', 'login_apple', 'logout', 'upload_slices', 'add_code', 'delete_space'], true)) {
 			return json_encode(['retcode' => 400, 'reason' => 'unknown action']);
 		}
 
@@ -632,7 +678,7 @@ function bstimer_sync(array $post, PDO $db, array $opts = [], ?int $now = null):
 			if (!bstimer_sync_valid_token($token)) {
 				return BSTIMER_SYNC_BAD;
 			}
-			return bstimer_sync_login($db, $t, $post, 'wca', $token, $now, $sessionDays);
+			return bstimer_sync_login_linked($db, $t, bstimer_sync_login($db, $t, $post, 'wca', $token, $now, $sessionDays), $appAudience);
 		}
 
 		// login_google: sign in with a Google token, optionally linking to a code's space
@@ -650,7 +696,7 @@ function bstimer_sync(array $post, PDO $db, array $opts = [], ?int $now = null):
 			if (!is_string($sub) || $sub === '') {
 				return BSTIMER_SYNC_UNAUTH;
 			}
-			return bstimer_sync_login($db, $t, $post, 'google', 'google:' . $sub, $now, $sessionDays);
+			return bstimer_sync_login_linked($db, $t, bstimer_sync_login($db, $t, $post, 'google', 'google:' . $sub, $now, $sessionDays), $appAudience);
 		}
 
 		// login_apple: sign in with an Apple identity token, optionally linking to a code's space
@@ -679,7 +725,15 @@ function bstimer_sync(array $post, PDO $db, array $opts = [], ?int $now = null):
 					bstimer_sync_apple_store($db, $t, $space, 'apple:' . $sub, $aud, $authCode, $exchange, $now);
 				}
 			}
-			return $result;
+			// Signed in by the app: from now on this account syncs with the server automatically.
+			$auds = is_array($aud) ? $aud : [$aud];
+			if ($appAudience !== '' && in_array($appAudience, $auds, true) && (json_decode($result, true)['retcode'] ?? null) === 0) {
+				$space = bstimer_sync_lookup_space($db, $t, bstimer_sync_key_hash('apple', 'apple:' . $sub));
+				if ($space !== null) {
+					bstimer_sync_mark_linked($db, $t, $space, $now);
+				}
+			}
+			return bstimer_sync_login_linked($db, $t, $result, $appAudience);
 		}
 
 		// everything else needs authentication
@@ -708,10 +762,17 @@ function bstimer_sync(array $post, PDO $db, array $opts = [], ?int $now = null):
 			return BSTIMER_SYNC_OK;
 		}
 
+		// linked: only whether the account syncs automatically (the hourly check; head would
+		// also send the manifest)
+		if ($action === 'linked') {
+			return json_encode(['retcode' => 0, 'linked' => bstimer_sync_linked($db, $t, $space, $appAudience)]);
+		}
+
 		if ($action === 'head') {
 			$version = bstimer_sync_newest_version($db, $t, $space);
 			$manifest = ($version === 0) ? null : bstimer_sync_newest_manifest($db, $t, $space);
-			return json_encode(['retcode' => 0, 'version' => $version, 'manifest' => $manifest]);
+			return json_encode(['retcode' => 0, 'version' => $version, 'manifest' => $manifest,
+				'linked' => bstimer_sync_linked($db, $t, $space, $appAudience)]);
 		}
 
 		if ($action === 'get_slices') {
@@ -994,6 +1055,7 @@ if (!defined('BSTIMER_TEST')) {
 		'rate_limits' => $c['sync_rate_limits'],
 		'google_client_id' => $c['google_client_id'] ?? '',
 		'apple_audiences' => array_values(array_filter([$c['apple_services_id'] ?? '', $c['apple_bundle_id'] ?? ''], 'strlen')),
+		'apple_app_audience' => $c['apple_bundle_id'] ?? '',
 	];
 	// With the Sign in with Apple key, keep each sign-in's refresh token so deleting the data revokes it.
 	$appleCfg = ['team_id' => $c['apple_team_id'] ?? '', 'key_id' => $c['apple_key_id'] ?? '', 'key_pem' => bstimer_apple_load_key($c['apple_key_file'] ?? '')];

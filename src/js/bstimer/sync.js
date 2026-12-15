@@ -1,13 +1,36 @@
 'use strict';
 
 var bsSync = execMain(function() {
-	var prefs = { 'autosync': true, 'settings': 'off', 'lastSync': 0, 'lastError': '' };
+	// syncpolicy.js decides automatic server sync. An old cached page may not load it: then never
+	// sync the server on its own and never check the link (iCloud still syncs).
+	var policy = (typeof syncPolicy !== 'undefined') ? syncPolicy : {
+		'LINK_CHECK_MS': 3600000,
+		'LINK_CHECK_TIMEOUT_MS': 5000,
+		'serverAuto': function() { return false; },
+		'autoNames': function(names) {
+			var out = [];
+			var i;
+			for (i = 0; i < names.length; i++) {
+				if (names[i] !== 'server') {
+					out.push(names[i]);
+				}
+			}
+			return out;
+		},
+		'manualNames': function(names) { return names.slice(); },
+		'needsLinkCheck': function() { return false; },
+		'showAutosyncOption': function(s) { return !!s['inApp']; },
+		'autosyncOn': function(prefs, s) { return s['inApp'] ? prefs['autosync'] !== false : true; }
+	};
+	var prefs = { 'autosync': true, 'settings': 'off', 'lastSync': 0, 'lastError': '', 'linked': null, 'linkCheckedAt': 0 };
 	var cred = null;
 	var timerRunning = false;
 	var pendingSync = false;
 	var syncing = false;
 	var syncPromise = null;
 	var syncTimer = null;
+	var pendingReason = null; // a sync asked for while one was running, run when it ends
+	var runNames = null; // backends of the running sync, once chosen
 	var autoErrorLogged = false;
 	var debugTag = 0;
 	var kvFallback = {};
@@ -64,9 +87,12 @@ var bsSync = execMain(function() {
 		}
 		return new Promise(function(resolve, reject) {
 			var tx = kvDb.transaction('kv', 'readwrite');
-			var req = tx.objectStore('kv').put(value, key);
-			req.onsuccess = function() { resolve(); };
-			req.onerror = function() { reject(req.error); };
+			tx.objectStore('kv').put(value, key);
+			// Resolve only once committed: sync often reloads the page right after saving, and a
+			// write that is accepted but not yet committed is lost when the page goes away.
+			tx.oncomplete = function() { resolve(); };
+			tx.onerror = function() { reject(tx.error); };
+			tx.onabort = function() { reject(tx.error || new Error('IndexedDB write aborted')); };
 		});
 	}
 
@@ -137,10 +163,27 @@ var bsSync = execMain(function() {
 		}
 	};
 
+	// Same account: the same code or the same session (adding a session to a code keeps it).
+	function sameAccount(a, b) {
+		if (!a || !b) {
+			return !a && !b;
+		}
+		return !!((a['code'] && a['code'] === b['code']) || (a['session'] && a['session'] === b['session']));
+	}
+
 	function setCredential(c) {
+		var changed = !sameAccount(cred, c);
 		cred = c;
 		var icloud = transports['icloud'];
 		var p = kvSet('serverCred', c);
+		if (changed) {
+			// another account: what was known about the old one no longer applies
+			prefs['linked'] = null;
+			prefs['linkCheckedAt'] = 0;
+			p = p.then(function() {
+				return savePrefs();
+			});
+		}
 		// In the app, the server code is kept in iCloud so other devices and reinstalls find it.
 		if (c && c['code'] && icloud && icloud['available']() && icloud['code']() !== c['code']) {
 			p = p.then(function() {
@@ -190,7 +233,52 @@ var bsSync = execMain(function() {
 			'credential': function() {
 				return cred;
 			},
-			'setCredential': setCredential
+			'setCredential': setCredential,
+			'noteLinked': function(linked) {
+				var was = prefs['linked'] === true;
+				prefs['linked'] = linked;
+				prefs['linkCheckedAt'] = Date.now();
+				savePrefs();
+				if (linked && !was && !(syncing && (runNames === null || runNames.indexOf('server') !== -1))) {
+					schedule('linked', 1000);
+				}
+				updateUI();
+			}
+		});
+	}
+
+	// The state syncpolicy.js decides on. In the app means the iOS bridge exists (even when
+	// iCloud itself is not available).
+	function policyState() {
+		return {
+			'inApp': !!transports['icloud'],
+			'cred': cred,
+			'linked': prefs['linked'] === true ? true : (prefs['linked'] === false ? false : null),
+			'linkCheckedAt': prefs['linkCheckedAt'] || 0
+		};
+	}
+
+	// Backends an automatic sync uses: iCloud always, the server only for linked accounts.
+	function autoActive() {
+		return policy['autosyncOn'](prefs, policyState()) && policy['autoNames'](activeNames(), policyState()).length > 0;
+	}
+
+	// Linked accounts sync with the server automatically; other devices with a credential ask at
+	// most once an hour (when the page opens or comes back). A failed check also counts, so an
+	// offline device or an expired session doesn't ask on every focus.
+	function checkLink() {
+		if (!transports['server'] || !policy['needsLinkCheck'](policyState(), Date.now())) {
+			return Promise.resolve();
+		}
+		var asked = transports['server']['checkLinked']();
+		var timeout = new Promise(function(resolve, reject) {
+			setTimeout(function() {
+				reject(new Error('link check timed out'));
+			}, policy['LINK_CHECK_TIMEOUT_MS'] || 5000);
+		});
+		return Promise.race([asked, timeout]).catch(function() {
+			prefs['linkCheckedAt'] = Date.now();
+			savePrefs();
 		});
 	}
 
@@ -219,7 +307,7 @@ var bsSync = execMain(function() {
 	}
 
 	// App: use the server code stored in iCloud (another device or an earlier install made
-	// it), or store ours there. Then, if there is still no code, create one.
+	// it), or store ours there. The app never creates a code on its own (see revealCode).
 	function reconcileCode() {
 		if (!icloudOn() || !transports['server']) {
 			return Promise.resolve();
@@ -233,13 +321,7 @@ var bsSync = execMain(function() {
 		if (!kv && cred && cred['code']) {
 			return transports['icloud']['setCode'](cred['code']).catch(function() {});
 		}
-		if (!cred) {
-			return transports['server']['createCode']().then(function() {
-				return resetState('server');
-			}).catch(function() {
-				// offline or server down: iCloud still syncs, try again next time
-			});
-		}
+		// The app never creates a server code on its own: only "Show my sync code" does.
 		return Promise.resolve();
 	}
 
@@ -603,7 +685,7 @@ var bsSync = execMain(function() {
 	var badge = null;
 
 	function badgeInfo() {
-		return { 'configured': !!pickTransport(), 'autosync': prefs['autosync'], 'paused': userPaused, 'syncing': syncing,
+		return { 'configured': !!pickTransport(), 'autosync': autoActive(), 'paused': userPaused, 'syncing': syncing,
 			'lastSync': prefs['lastSync'], 'lastError': prefs['lastError'], 'now': Date.now() };
 	}
 
@@ -840,15 +922,7 @@ var bsSync = execMain(function() {
 		if (icloud && transports['server'] && !codeShown) {
 			var $reveal = $('<a class="click">').text('Show my sync code (for the website)');
 			$reveal.on('click', function() {
-				codeShown = true;
-				if (cred && cred['code']) {
-					renderSync();
-					return;
-				}
-				setStatus('Syncing…');
-				syncNow('manual').then(function() {
-					renderSync();
-				});
+				revealCode().catch(function() {});
 			});
 			$div.append($reveal);
 		}
@@ -900,12 +974,17 @@ var bsSync = execMain(function() {
 			$div.append($appleLink);
 		}
 
-		var $autosync = $('<label>');
-		var $autosyncCb = $('<input type="checkbox">');
-		$autosyncCb.prop('checked', prefs['autosync']);
-		$autosync.append($autosyncCb);
-		$autosync.append(document.createTextNode(' Sync automatically'));
-		$div.append($autosync);
+		// The website syncs with the server only on "Sync now" (unless the account is linked
+		// through the app): no option there.
+		var $autosyncCb = null;
+		if (policy['showAutosyncOption'](policyState())) {
+			var $autosync = $('<label>');
+			$autosyncCb = $('<input type="checkbox">');
+			$autosyncCb.prop('checked', prefs['autosync']);
+			$autosync.append($autosyncCb);
+			$autosync.append(document.createTextNode(' Sync automatically'));
+			$div.append($autosync);
+		}
 
 		var $settings = $('<label>');
 		var $settingsCb = $('<input type="checkbox">');
@@ -1088,13 +1167,15 @@ var bsSync = execMain(function() {
 		ui['autosync'] = $autosyncCb;
 		ui['settings'] = $settingsCb;
 
-		$autosyncCb.on('change', function() {
-			prefs['autosync'] = $autosyncCb.prop('checked');
-			savePrefs();
-			if (prefs['autosync']) {
-				schedule('manual', 0);
-			}
-		});
+		if ($autosyncCb) {
+			$autosyncCb.on('change', function() {
+				prefs['autosync'] = $autosyncCb.prop('checked');
+				savePrefs();
+				if (prefs['autosync']) {
+					schedule('change', 0);
+				}
+			});
+		}
 
 		$settingsCb.on('change', function() {
 			prefs['settings'] = $settingsCb.prop('checked') ? 'settings' : 'off';
@@ -1110,6 +1191,7 @@ var bsSync = execMain(function() {
 	// or are replaced by this device's data if the first one replaced anything.
 	function syncNow(reason, strategy, first) {
 		if (syncing && syncPromise) {
+			notePending(reason);
 			return syncPromise;
 		}
 		return (ready || Promise.resolve()).then(function() {
@@ -1141,7 +1223,7 @@ var bsSync = execMain(function() {
 				}
 				if (r['status'] === 'ok' && r['applied']) {
 					var rest = names.slice(i);
-					prefs['followUp'] = rest.length ? { 'names': rest, 'strategy': follow, 'deletionOk': run['deletionOk'] || false } : null;
+					prefs['followUp'] = rest.length ? { 'names': rest, 'strategy': follow, 'deletionOk': run['deletionOk'] || false, 'manual': !!run['manual'] } : null;
 					return results;
 				}
 				return next();
@@ -1176,8 +1258,16 @@ var bsSync = execMain(function() {
 		return out;
 	}
 
+	// Remember a sync asked for while another runs; "Sync now" is never replaced by an automatic one.
+	function notePending(reason) {
+		if (pendingReason !== 'manual') {
+			pendingReason = reason;
+		}
+	}
+
 	function syncNowReady(reason, strategy, first) {
 		if (syncing && syncPromise) {
+			notePending(reason);
 			return syncPromise;
 		}
 		if (reason === 'manual') {
@@ -1189,18 +1279,49 @@ var bsSync = execMain(function() {
 		if (!pickTransport()) {
 			return Promise.resolve({ 'status': 'unavailable' });
 		}
+		var manual = reason === 'manual';
+		if (!manual && !prefs['followUp'] && policy['autoNames'](activeNames(), policyState()).length === 0) {
+			// e.g. the website, or the app on a device whose account is not linked and has no iCloud
+			return Promise.resolve({ 'status': 'unavailable' });
+		}
 		if (timerRunning && reason !== 'manual') {
 			pendingSync = true;
 			return Promise.resolve({ 'status': 'deferred' });
 		}
+		function runPending() {
+			var again = pendingReason;
+			pendingReason = null;
+			if (!again) {
+				return;
+			}
+			if (again === 'manual') {
+				setTimeout(function() {
+					syncNow('manual');
+				}, 0);
+			} else {
+				schedule(again, 1000);
+			}
+		}
 		syncing = true;
 		updateUI();
-		var run = { 'reload': false, 'deletionOk': false, 'follow': null };
+		var run = { 'reload': false, 'deletionOk': false, 'follow': null, 'manual': manual };
 		syncPromise = ready.then(function() {
 			return reconcileCode();
 		}).then(function() {
-			var names = activeNames();
+			// A new device or reinstall gets its code from iCloud just now (reconcileCode), which
+			// resets linked: ask before choosing, so a linked account's first sync includes the server.
+			if (!manual) {
+				return checkLink();
+			}
+			return null;
+		}).then(function() {
 			var fu = prefs['followUp'];
+			// A run interrupted by a reload continues with the backends of how it started: a
+			// "Sync now" that reloaded after iCloud must still reach the server.
+			var asManual = manual || !!(fu && fu['manual'] && !strategy && !first);
+			var names = asManual ? policy['manualNames'](activeNames(), policyState())
+				: policy['autoNames'](activeNames(), policyState());
+			runNames = names;
 			prefs['followUp'] = null;
 			if (fu && !strategy && !first) {
 				// finish the run that an apply interrupted
@@ -1254,15 +1375,50 @@ var bsSync = execMain(function() {
 		}).then(function(result) {
 			syncing = false;
 			syncPromise = null;
+			runNames = null;
 			updateUI();
+			runPending();
 			return result;
 		}).catch(function(e) {
 			syncing = false;
 			syncPromise = null;
+			runNames = null;
 			updateUI();
+			runPending();
 			return { 'status': 'error', 'error': String(e) };
 		});
 		return syncPromise;
+	}
+
+	// "Show my sync code (for the website)": use the code iCloud already holds (another device made
+	// it); only when there is none anywhere, make one. Replacing iCloud's code would move every
+	// device to a new, empty account and lose the Sign in with Apple link.
+	function revealCode() {
+		codeShown = true;
+		if (cred && cred['code']) {
+			renderSync();
+			return Promise.resolve();
+		}
+		setStatus('Syncing…');
+		return (ready || Promise.resolve()).then(function() {
+			return reconcileCode();
+		}).then(function() {
+			if (cred) {
+				return null;
+			}
+			return transports['server']['createCode']().then(function() {
+				return resetState('server');
+			});
+		}).then(function() {
+			return syncNow('manual');
+		}).then(function() {
+			renderSync();
+		}, function(e) {
+			codeShown = false;
+			prefs['lastError'] = String(e);
+			renderSync();
+			throw e;
+		});
 	}
 
 	// Autosync
@@ -1271,8 +1427,8 @@ var bsSync = execMain(function() {
 	var userPaused = false;
 
 	function schedule(reason, delayMs) {
-		if (!prefs['autosync'] || userPaused) { return; }
-		if (!pickTransport()) { return; }
+		if (userPaused || !policy['autosyncOn'](prefs, policyState())) { return; }
+		if (policy['autoNames'](activeNames(), policyState()).length === 0) { return; }
 		if (syncTimer) {
 			clearTimeout(syncTimer);
 		}
@@ -1370,6 +1526,7 @@ var bsSync = execMain(function() {
 			}
 			$(function() {
 				schedule('load', 2000);
+				checkLink();
 				// syncbadge.js can be missing when a cached index.php predates it, and an error here
 				// would stop csTimer's other ready handlers.
 				if (typeof syncBadge !== 'undefined') {
@@ -1429,6 +1586,7 @@ var bsSync = execMain(function() {
 			$(document).on('visibilitychange', function() {
 				if (document.visibilityState === 'visible') {
 					schedule('visible', 1000);
+					checkLink();
 				}
 			});
 
@@ -1446,11 +1604,16 @@ var bsSync = execMain(function() {
 		'syncNow': syncNow,
 		'setCredential': setCredential,
 		'transports': transports,
+		'running': function() { return !!syncing; },
+		'revealCode': revealCode,
+		'credential': function() { return cred; },
+		'codeShown': function() { return codeShown; },
 		// called by the iOS app when another device changed the server code in iCloud
 		'cloudCodeChanged': function(code) {
 			if (transports['icloud']) {
 				transports['icloud']['noteCode'](code);
 				schedule('change', 1000);
+				checkLink();
 			}
 		}
 	};

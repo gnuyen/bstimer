@@ -201,3 +201,113 @@ test("loginApple sends Apple's authorization code with the token", async () => {
 	await assert.rejects(x.t.loginApple('a.b.c', true));
 	assert.equal(actions(srv, 'login_apple')[1].auth_code, undefined, 'no code, no field');
 });
+
+// ---------- linked (automatic server sync only for accounts linked through the app) ----------
+// See test/php/synclinked.test.php and test/js/syncpolicy.test.js.
+const APP_AUD = 'org.example.app';
+// Mark a space as linked the way the 6 accounts linked before this change are: an Apple grant
+// stored for the app's bundle id.
+function linkByGrant(srv, code) {
+	execFileSync('php', ['-r', `
+		define('BSTIMER_TEST', true); require ${JSON.stringify(path.join(root, 'src/sync.php'))};
+		$db = new PDO('sqlite:' . ${JSON.stringify(srv.db)}, null, null, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
+		$t = bstimer_sync_tables($db, 'bstimer_sync_');
+		$space = bstimer_sync_lookup_space($db, $t, bstimer_sync_key_hash('code', bstimer_sync_normalize_code(${JSON.stringify(code)})));
+		$db->prepare('INSERT INTO bstimer_sync_apple (space_id, sub_hash, client_id, refresh_token, created) VALUES (?, ?, ?, ?, ?)')
+			->execute([$space, bstimer_sync_key_hash('apple', 'apple:T'), ${JSON.stringify(APP_AUD)}, 'rt', 1]);
+	`]);
+}
+
+test('every head reply passes linked to noteLinked', async () => {
+	const srv = server({ apple_app_audience: APP_AUD });
+	const seen = [];
+	const x = transport(srv, { noteLinked: (v) => { seen.push(v); } });
+	await x.t.createCode();
+	await x.t.get();
+	assert.deepEqual(seen, [false], 'a plain code is not linked');
+	await x.t.put(snapshot(3), null);
+	linkByGrant(srv, x.cred.code);
+	await x.t.get();
+	assert.equal(seen[seen.length - 1], true, 'after linking, the next head says linked');
+});
+
+test("checkLinked asks with one small 'linked' request and answers true or false", async () => {
+	const srv = server({ apple_app_audience: APP_AUD });
+	const seen = [];
+	const x = transport(srv, { noteLinked: (v) => { seen.push(v); } });
+	await x.t.createCode();
+	const before = srv.calls.length;
+	assert.equal(await x.t.checkLinked(), false);
+	assert.deepEqual(srv.calls.slice(before).map((c) => c.action), ['linked'], "exactly one request, 'linked' (head would also send the manifest)");
+	linkByGrant(srv, x.cred.code);
+	assert.equal(await x.t.checkLinked(), true);
+	assert.deepEqual(seen.slice(-2), [false, true], 'and tells noteLinked each time');
+});
+
+test('checkLinked without a credential makes no request', async () => {
+	const srv = server({ apple_app_audience: APP_AUD });
+	const x = transport(srv, { noteLinked: () => { throw new Error('must not be called'); } });
+	assert.equal(await x.t.checkLinked(), null);
+	assert.equal(srv.calls.length, 0);
+});
+
+test('without noteLinked the transport still works (older callers)', async () => {
+	const srv = server({ apple_app_audience: APP_AUD });
+	const x = transport(srv);
+	await x.t.createCode();
+	await x.t.put(snapshot(2), null);
+	const got = await x.t.get();
+	assert.equal(got.data.sessions.u1.solves.length, 2);
+	assert.equal(await x.t.checkLinked(), false);
+});
+
+test('a sign-in reply with linked passes it on', async () => {
+	const seen = [];
+	const posts = [];
+	const fake = (params) => { posts.push(params); return Promise.resolve({ retcode: 0, session: 'S', linked: true }); };
+	const x = transport({ post: fake }, { noteLinked: (v) => { seen.push(v); } });
+	x.cred = { code: 'ABCD' };
+	await x.t.loginApple('tok', false, 'ac');
+	assert.deepEqual(seen, [true]);
+	assert.equal(x.cred.session, 'S');
+});
+
+test('after a sign-in, linked is reported only once the new credential is stored', async () => {
+	// sync.js forgets the linked answer when the credential changes to another account, so the
+	// answer for the new account must come after the credential.
+	const order = [];
+	const fake = () => Promise.resolve({ retcode: 0, session: 'S2', linked: true });
+	const x = transport({ post: fake }, {
+		noteLinked: (v) => { order.push('noteLinked'); },
+		setCredential: (c) => { order.push('setCredential'); return Promise.resolve(); },
+	});
+	x.cred = null;
+	await x.t.loginApple('tok', true, '');
+	assert.deepEqual(order, ['setCredential', 'noteLinked']);
+});
+
+test('a linked answer for an account the page has since switched away from is ignored', async () => {
+	// The check for code A is in flight when the page switches to code B: A's answer must not be
+	// recorded as B's.
+	const seen = [];
+	let x;
+	const fake = (params) => {
+		if (params.action === 'linked' || params.action === 'head') {
+			x.cred = { code: 'BBBB' }; // switched while the request was in flight
+		}
+		return Promise.resolve({ retcode: 0, linked: true, version: 0 });
+	};
+	x = transport({ post: fake }, { noteLinked: (v) => { seen.push(v); } });
+	x.cred = { code: 'AAAA' };
+	await x.t.checkLinked();
+	assert.deepEqual(seen, [], 'checkLinked');
+	x.cred = { code: 'AAAA' };
+	await x.t.get();
+	assert.deepEqual(seen, [], 'get');
+	x.cred = { code: 'AAAA' };
+	const steady = (params) => Promise.resolve({ retcode: 0, linked: true, version: 0 });
+	const y = transport({ post: steady }, { noteLinked: (v) => { seen.push(v); } });
+	y.cred = { code: 'AAAA' };
+	await y.t.checkLinked();
+	assert.deepEqual(seen, [true], 'an answer for the same account is still passed on');
+});

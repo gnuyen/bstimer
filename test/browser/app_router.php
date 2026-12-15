@@ -55,6 +55,53 @@ if ($path === '/oauthhits') {
 	return true;
 }
 
+// Counts sync.php requests per port (GET /synchits[?reset=1] reads {"8080": {"head": 2, ...}, ...}),
+// so the test can prove a device did not contact the server at all.
+$synchits = sys_get_temp_dir() . '/bstimer-synchits.json';
+if ($path === '/sync.php') {
+	$host = $_SERVER['HTTP_HOST'] ?? '';
+	$port = substr($host, strrpos($host, ':') + 1);
+	$fp = fopen($synchits, 'c+');
+	flock($fp, LOCK_EX);
+	$h = json_decode(stream_get_contents($fp), true) ?: [];
+	$action = (string)($_POST['action'] ?? '?');
+	$h[$port][$action] = ($h[$port][$action] ?? 0) + 1;
+	ftruncate($fp, 0);
+	rewind($fp);
+	fwrite($fp, json_encode($h));
+	fclose($fp);
+	return false; // the real sync.php answers
+}
+if ($path === '/synchits') {
+	header('Content-Type: application/json');
+	echo @file_get_contents($synchits) ?: '{}';
+	if (($_GET['reset'] ?? '') === '1') {
+		@unlink($synchits);
+	}
+	return true;
+}
+
+// Test only: link the account behind ?code= as the app's Sign in with Apple does, by storing an
+// Apple grant for the app's bundle id (the test config must set apple_bundle_id). A real Apple
+// sign-in can't run in this test; test/php/synclinked.test.php covers that path.
+if ($path === '/testlink') {
+	define('BSTIMER_TEST', true);
+	require __DIR__ . '/../../src/sync.php';
+	$c = bstimer_config();
+	$db = new PDO($c['sync_dsn'], null, null, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
+	$t = bstimer_sync_tables($db, $c['sync_table_prefix'] ?? 'bstimer_sync_');
+	$space = bstimer_sync_lookup_space($db, $t, bstimer_sync_key_hash('code', bstimer_sync_normalize_code((string)($_GET['code'] ?? ''))));
+	header('Content-Type: application/json');
+	if ($space === null || ($c['apple_bundle_id'] ?? '') === '') {
+		echo '{"ok":false}';
+		return true;
+	}
+	$db->prepare("INSERT INTO " . $t['apple'] . " (space_id, sub_hash, client_id, refresh_token, created) VALUES (?, ?, ?, ?, ?)")
+		->execute([$space, bstimer_sync_key_hash('apple', 'apple:e2e:' . $space), $c['apple_bundle_id'], 'rt', time()]);
+	echo '{"ok":true}';
+	return true;
+}
+
 if ($path === '/js/bstimer/config.local.js') {
 	header('Content-Type: application/javascript');
 	echo "var SITE_CONFIG = {'syncServer': 'sync.php', 'compServer': '', 'battleSocket': '', 'supportUrl': 'help.html', 'privacyUrl': 'policy.html'};\n";

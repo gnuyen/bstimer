@@ -130,8 +130,41 @@ var syncServer = (function() {
 			return !!(cred && (cred['code'] || cred['session']));
 		}
 
+		// Tell the page whether this account syncs with the server automatically (linked
+		// through the app's Sign in with Apple).
+		function noteLinked(reply) {
+			if (reply && typeof reply['linked'] === 'boolean' && deps['noteLinked']) {
+				deps['noteLinked'](reply['linked']);
+			}
+		}
+
+		// The same account: same code and same session (both may be absent).
+		function sameCredential(a, b) {
+			a = a || {};
+			b = b || {};
+			return (a['code'] || null) === (b['code'] || null) && (a['session'] || null) === (b['session'] || null);
+		}
+
+		// Ask the server whether the account is linked: one small request, none without a credential.
+		function checkLinked() {
+			if (!available()) {
+				return Promise.resolve(null);
+			}
+			var asked = deps['credential']();
+			return call({ 'action': 'linked' }).then(function(reply) {
+				if (sameCredential(asked, deps['credential']())) {
+					noteLinked(reply);
+				}
+				return reply['linked'] === true;
+			});
+		}
+
 		function get() {
+			var asked = deps['credential']();
 			return call({ 'action': 'head' }).then(function(reply) {
+				if (sameCredential(asked, deps['credential']())) {
+					noteLinked(reply);
+				}
 				if (reply['version'] === 0) {
 					return null;
 				}
@@ -341,6 +374,8 @@ var syncServer = (function() {
 					next['code'] = cred['code'];
 				}
 				return deps['setCredential'](next).then(function() {
+					// after the credential: a new credential forgets what was known about the old one
+					noteLinked(r);
 					return { 'created': r['created'] };
 				});
 			});
@@ -363,6 +398,7 @@ var syncServer = (function() {
 			'label': 'bsTimer server',
 			'available': available,
 			'get': get,
+			'checkLinked': checkLinked,
 			'put': put,
 			'versions': versions,
 			'restore': restore,

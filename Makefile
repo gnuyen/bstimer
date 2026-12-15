@@ -34,6 +34,7 @@ bstimer/syncengine.js \
 bstimer/synctransport.js \
 bstimer/syncicloud.js \
 bstimer/syncbadge.js \
+bstimer/syncpolicy.js \
 bstimer/sync.js \
 logohint.js \
 bstimer/appupdate.js \

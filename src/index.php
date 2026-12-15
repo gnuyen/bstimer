@@ -38,6 +38,7 @@
   <script type="text/javascript" src="js/bstimer/synctransport.js"></script>
   <script type="text/javascript" src="js/bstimer/syncicloud.js"></script>
   <script type="text/javascript" src="js/bstimer/syncbadge.js"></script>
+  <script type="text/javascript" src="js/bstimer/syncpolicy.js"></script>
   <script type="text/javascript" src="js/bstimer/sync.js"></script>
   <script type="text/javascript" src="js/logohint.js"></script>
   <script type="text/javascript" src="js/bstimer/appupdate.js"></script>

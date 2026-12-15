@@ -5,7 +5,8 @@ The site is served by `php -S 127.0.0.1:8080 ../test/browser/app_router.php` fro
 tunnelled so that http://localhost:8080/, http://localhost:8081/ and http://localhost:8082/
 all reach it. 8080 = app device A, 8081 = app device B (both have a fake iCloud bridge
 shared through POST /fakecloud), 8082 = a plain web browser W (no bridge).
-Needs: `safaridriver -p 4444` running.
+Needs: `safaridriver -p 4444` running, and a test config (BSTIMER_CONFIG) with a SQLite
+sync_dsn and apple_bundle_id set (the /testlink step links accounts the way the app does).
 """
 import json
 import sys
@@ -168,9 +169,54 @@ def wait_idle(timeout=60):
         time.sleep(0.5)
 
 
+def sync_settled():
+    """Sync now; when the sync brought in changes the page reloads, so wait for the new page."""
+    js('window.__e2eBefore = 1; return 1;')
+    r = sync()
+    if r.get('applied'):
+        end = time.time() + 30
+        while time.time() < end and js('return window.__e2eBefore === 1') is True:
+            time.sleep(0.5)
+        wait_ready(180)
+        wait_idle()
+    return r
+
+
+def hits(reset=False):
+    """sync.php requests per port since the last reset: {'8080': {'head': 2, ...}}."""
+    with urllib.request.urlopen(A + 'synchits' + ('?reset=1' if reset else ''), timeout=30) as r:
+        return json.loads(r.read() or b'{}')
+
+
+def server_calls(port):
+    return sum(hits().get(str(port), {}).values())
+
+
+def link(code):
+    """Test only: link the account as the app's Sign in with Apple does (see app_router.php)."""
+    with urllib.request.urlopen(A + 'testlink?code=' + code, timeout=30) as r:
+        return json.loads(r.read() or b'{}').get('ok')
+
+
+def add_solve(comment, ms, ts):
+    """A real solve, the way csTimer's timer reports one: the 'time' signal [comment, scramble,
+    [penalty, ms], timestamp]. It lands in the current session (3x3 here) and triggers autosync."""
+    js('kernel.pushSignal("time", [arguments[0], "R U R\' U\'", [0, arguments[1]], arguments[2]]); return 1;', comment, ms, ts)
+    time.sleep(1)
+
+
+def count(session):
+    return len(json.loads(all_solves()).get(session, []))
+
+
 try:
-    # ---- step 1: app A autosyncs to iCloud without any sign-in
+    # The rules (2026-12-15): iCloud syncs the app automatically. The server syncs automatically
+    # only for accounts linked through the app's Sign in with Apple; otherwise only "Sync now".
+    # The app never creates a server code on its own.
+
+    # ---- step 1: app A autosyncs to iCloud only, and never contacts the server
     cloud('reset')
+    hits(reset=True)
     check('app A loads', goto(A))
     reset()
     load_data([['3x3', N_SOLVES, 1760000000], ['OH', 500, 1761000000]])
@@ -184,14 +230,17 @@ try:
     wait_for(a_in_cloud, timeout=90)
     check('app A autosyncs to iCloud without any sign-in', len(cloud_solves().get('3x3', [])) == N_SOLVES,
           {k: len(v) for k, v in cloud_solves().items()})
+    time.sleep(10)
+    wait_idle()
+    check('app A created no server code', not cloud('peek').get('code'), cloud('peek').get('code'))
+    check('app A made no server request at all', server_calls(8080) == 0, hits())
+    open_export()
+    st = status_text() or ''
+    check('app shows iCloud in the heading', 'iCloud' in st, st)
+    check('app keeps the "Sync automatically" option', 'Sync automatically' in st, st)
+    check('app hides the code until asked', 'Sync code:' not in st, st)
 
-    def code_in_cloud():
-        st = cloud('peek')
-        return st.get('code') if st.get('code') else None
-    code = wait_for(code_in_cloud, timeout=90)
-    check('app A created a server code and stored it in iCloud', bool(code), code)
-
-    # ---- step 2: app B gets the data from iCloud on its own
+    # ---- step 2: app B gets the data from iCloud on its own, without the server
     check('app B loads', goto(B))
     reset()
 
@@ -214,19 +263,32 @@ try:
     check('app B 3x3 equals A original', b.get('3x3') == a_before.get('3x3'),
           (len(b.get('3x3', [])), len(a_before.get('3x3', []))))
     wait_idle()
-    check('app B uses the same server code from iCloud',
-          js('return bsSync.transports.server.available()') is True,
-          js('return bsSync.transports.server.available()'))
-    wait_for(lambda: js("return JSON.stringify(bsSync.transports.icloud.code())") == json.dumps(code), 30)
-    check('app B icloud code matches',
-          js("return JSON.stringify(bsSync.transports.icloud.code())") == json.dumps(code),
-          (js("return JSON.stringify(bsSync.transports.icloud.code())"), code))
+    check('app B made no server request at all', server_calls(8081) == 0, hits())
 
-    # ---- step 3: web W joins through the server copy
+    # ---- step 3: A asks for its code for the website: manual server sync only
+    check('app A reloads', goto(A))
+    wait_idle()
+    open_export()
+    click_link('Show my sync code (for the website)')
+    st = wait_status(lambda t: 'Sync code:' in t, 60)
+    wait_idle()  # the code shows as soon as it exists; the upload may still be running
+    code = cloud('peek').get('code')
+    check('asking for the code creates one and stores it in iCloud', bool(code) and 'Sync code:' in st, (code, st))
+    check('and syncs A to the server once', hits().get('8080', {}).get('put', 0) >= 1, hits())
+    before = server_calls(8080)
+    add_solve('from A', 6666, 1769999990)
+    time.sleep(12)
+    wait_idle()
+    check('A still autosyncs to iCloud', len(cloud_solves().get('3x3', [])) == N_SOLVES + 1, len(cloud_solves().get('3x3', [])))
+    check('but not to the server (not linked): no request after a new solve', server_calls(8080) == before, hits())
+
+    # ---- step 4: web W joins with the code; the website syncs only when asked
     check('web W loads', goto(W))
     reset()
     open_export()
-    check('web shows the start options', 'Use a code from another device' in (status_text() or ''), status_text())
+    st = status_text() or ''
+    check('web shows the start options', 'Use a code from another device' in st, st)
+    check('web has no "Sync automatically" option', 'Sync automatically' not in st, st)
     click_link('Use a code from another device')
     time.sleep(1)
     wd('POST', S + '/alert/text', {'text': code.lower()})
@@ -234,51 +296,64 @@ try:
     time.sleep(3)
     wait_ready(180)
     w = json.loads(all_solves())
-    check('web gets the data through the server copy',
-          len(w.get('3x3', [])) == N_SOLVES and len(w.get('OH', [])) == 500,
+    check('web gets the data the app synced by hand (without A\'s unsynced solve)',
+          len(w.get('3x3', [])) == N_SOLVES and len(w.get('OH', [])) == 500 and 'from A' not in json.dumps(w),
           {k: len(v) for k, v in w.items()})
-    js_async('''
-var d = JSON.parse(kernel.getProp("sessionData")), n = ~~kernel.getProp("sessionN"), idx = 0;
-for (var i = 1; i <= n; i++) if (d[i].name == "OH") idx = i;
-storage.exportAll().then(function(o){ o["session" + idx].push([[0, 7777], "W U2", "from web", 1769999999]); return storage.importAll(o); }).then(function(){ done(1); });''')
-    time.sleep(1)
+    open_export()
+    check('web still has no "Sync automatically" option after joining', 'Sync automatically' not in (status_text() or ''), status_text())
+    before = server_calls(8082)
+    add_solve('from web', 7777, 1769999999)
+    time.sleep(12)
+    check('web does not sync on its own after a solve', server_calls(8082) == before, hits())
     r = sync()
-    check('web uploads its solve', r.get('status') == 'ok' and r.get('pushed'), r)
+    check('"Sync now" on the web uploads its solve', r.get('status') == 'ok' and r.get('pushed'), r)
 
-    # ---- step 4: app A gets the web solve from the server copy
+    # ---- step 5: unlinked app A does not pick up the web solve until "Sync now"
     check('app A reloads', goto(A))
-    r = sync()
-    time.sleep(3)
-    wait_ready(180)
+    time.sleep(10)
+    wait_idle()
+    check('A did not fetch the web solve on its own', 'from web' not in json.dumps(json.loads(all_solves()).get('3x3', [])),
+          count('3x3'))
+    r = sync_settled()
+    check('"Sync now" on A syncs with the server', r.get('status') == 'ok' and r.get('applied'), r)
+    oh = json.loads(all_solves()).get('3x3', [])
+    check('A now has both the web solve and its own', len(oh) == N_SOLVES + 2 and 'from web' in json.dumps(oh) and 'from A' in json.dumps(oh), len(oh))
 
-    def a_oh_501():
-        a = json.loads(all_solves())
-        return a if len(a.get('OH', [])) == 501 else None
-    wait_for(a_oh_501, timeout=60)
-    check('app A gets the web solve from the server copy', len(json.loads(all_solves()).get('OH', [])) == 501,
-          {k: len(v) for k, v in json.loads(all_solves()).items()})
-
-    def a_oh_501_cloud():
+    def in_cloud(n):
         c = cloud_solves()
-        return c if len(c.get('OH', [])) == 501 else None
-    wait_for(a_oh_501_cloud, timeout=90)
-    check('app A passes the web solve on to iCloud', len(cloud_solves().get('OH', [])) == 501,
-          {k: len(v) for k, v in cloud_solves().items()})
+        return c if len(c.get('3x3', [])) == n else None
+    wait_for(lambda: in_cloud(N_SOLVES + 2), timeout=90)
+    check('and passes them on to iCloud', len(cloud_solves().get('3x3', [])) == N_SOLVES + 2, len(cloud_solves().get('3x3', [])))
 
-    # ---- step 5: app B gets the web solve through iCloud
+    # ---- step 6: once linked through the app, every device and the website sync automatically
+    check('the account is linked (as the app\'s Sign in with Apple does)', link(code), code)
     check('app B reloads', goto(B))
-    r = sync()
-    time.sleep(3)
-    wait_ready(180)
+    wait_for(lambda: js('return bsSync.transports.server && bsSync.transports.server.available()') is True, 60)
+    check('B has the code from iCloud', js('return bsSync.transports.server.available()') is True)
+    time.sleep(8)
+    wait_idle()
+    check('B learned it is linked when it opened (one check)', hits().get('8081', {}).get('head', 0) >= 1, hits())
+    check('B now syncs with the server automatically', hits().get('8081', {}).get('head', 0) >= 1 and count('3x3') == N_SOLVES + 2, (hits(), count('3x3')))
+    check('web W reloads', goto(W))
+    time.sleep(8)
+    wait_idle()
+    check('W asked within the hour, so it has not looked again yet', hits().get('8082', {}).get('put', 0) <= 1, hits())
+    r = sync_settled()
+    check('"Sync now" on W also refreshes whether the account is linked', r.get('status') == 'ok', r)
+    before = hits().get('8082', {}).get('put', 0)
+    add_solve('web after link', 8888, 1770000001)
+    end = time.time() + 30
+    while time.time() < end and hits().get('8082', {}).get('put', 0) == before:
+        time.sleep(1)
+    check('the website now syncs on its own after a solve', hits().get('8082', {}).get('put', 0) > before, hits())
+    check('app B reloads again', goto(B))
 
-    def b_oh_501():
-        b = json.loads(all_solves())
-        return b if len(b.get('OH', [])) == 501 else None
-    wait_for(b_oh_501, timeout=60)
-    check('app B gets the web solve through iCloud', len(json.loads(all_solves()).get('OH', [])) == 501,
-          {k: len(v) for k, v in json.loads(all_solves()).items()})
+    def b_has_web_after_link():
+        return 'web after link' in json.dumps(json.loads(all_solves()).get('3x3', [])) or None
+    wait_for(b_has_web_after_link, timeout=90)
+    check('B picks up the website solve on its own', bool(b_has_web_after_link()), count('3x3'))
 
-    # ---- step 6: deletion asked once for both backends (on B)
+    # ---- step 7: deletion asked once for both backends (on B, linked)
     wait_idle()
     js_async('''
 var d = JSON.parse(kernel.getProp("sessionData")), n = ~~kernel.getProp("sessionN"), idx = 0;
@@ -298,14 +373,14 @@ storage.exportAll().then(function(o){ o["session" + idx] = o["session" + idx].sl
         time.sleep(0.3)
     check('then asks whether to delete', 'OK: delete' in (alert_text() or ''), alert_text())
     wd('POST', S + '/alert/accept', {})
-    count = 0
+    n_alerts = 0
     end = time.time() + 20
     while time.time() < end:
         if alert_text() is not None:
-            count += 1
+            n_alerts += 1
             wd('POST', S + '/alert/dismiss', {})
         time.sleep(0.5)
-    check('asked only once for iCloud and the server copy', count == 0, count)
+    check('asked only once for iCloud and the server copy', n_alerts == 0, n_alerts)
 
     def cloud_3x3_100():
         c = cloud_solves()
@@ -324,15 +399,10 @@ storage.exportAll().then(function(o){ o["session" + idx] = o["session" + idx].sl
     wait_for(server_3x3_100, timeout=60)
     check('deletion reached the server copy', server_3x3_100() == 100, server_3x3_100())
 
-    # ---- step 7: app UI (still on B)
+    # ---- step 8: app UI (still on B)
     wait_idle()
     open_export()
-    check('app shows iCloud in the heading', 'iCloud' in (status_text() or ''), status_text())
-    check('app hides the code until asked', 'Sync code:' not in (status_text() or ''), status_text())
-    click_link('Show my sync code (for the website)')
-    time.sleep(2)
     st = status_text() or ''
-    check('app shows the code on request', code.replace('-', '') in st.replace('-', ''), st)
     check('app has no web-only sign-in links', 'Sign in with WCA' not in st, st)
 finally:
     wd('DELETE', S)

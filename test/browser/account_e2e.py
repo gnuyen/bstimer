@@ -230,9 +230,18 @@ try:
     r = json.loads(js_async('bsSync.syncNow("manual").then(function(r){ done(JSON.stringify(r)); });'))
     wait_idle()
     st = cloud('peek')
-    check('the app synced to iCloud and keeps a server code there',
-          st['data'] is not None and st['code'], st)
+    check('the app synced to iCloud and made no server code on its own', st['data'] is not None and not st['code'], st)
+    # The app has a server copy only after the user asks for the code (account not linked, so
+    # the copy syncs by hand only). Deleting must still remove it.
+    open_export()
+    click_link('Show my sync code (for the website)')
+    wait_status(lambda t: 'Sync code:' in t, 60)
+    wait_idle()
+    st = cloud('peek')
+    check('asking for the code made a server copy, kept in iCloud', bool(st['code']), st)
     code = st['code']
+    check('the server copy exists', server({'action': 'head', 'code': code})['retcode'] == 0,
+          server({'action': 'head', 'code': code}))
     open_export()
     click_link('Delete synced data…')
     texts = accept_alerts(20)
