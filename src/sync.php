@@ -155,7 +155,82 @@ function bstimer_sync_ensure_schema(PDO $db, string $prefix): void
 	// Sign in with Apple grants (refresh tokens), kept only to revoke them on deletion.
 	$apple = $quote . $prefix . 'apple' . $quote;
 	$db->exec("CREATE TABLE IF NOT EXISTS $apple ($sp CHAR(32) NOT NULL, {$quote}sub_hash{$quote} CHAR(64) NOT NULL, {$quote}client_id{$quote} VARCHAR(255) NOT NULL, {$quote}refresh_token{$quote} TEXT NOT NULL, $created BIGINT NOT NULL, PRIMARY KEY ({$quote}sub_hash{$quote}, {$quote}client_id{$quote}))$charset");
+	bstimer_sync_ensure_version_tables($db, $prefix, $quote, $charset);
 	$done[$db] = true;
+}
+
+// ---- which pages sync, and the data format gate (test/php/syncversion.test.php) ----
+// Pages send proto, page and app with every request; deployed and cached pages send none (proto
+// 0). An account's format only rises when a put names a newer one the server knows (opts
+// max_format; 0 while no newer format exists). When a format change makes solves unreadable to
+// older pages, refuse their head and get_slices too, not only their writes.
+
+// Create the per-day put counters and the per-account format gate tables.
+function bstimer_sync_ensure_version_tables(PDO $db, string $prefix, string $quote, string $charset): void
+{
+	$puts = $quote . $prefix . 'page_puts' . $quote;
+	$day = $quote . 'day' . $quote;
+	$proto = $quote . 'proto' . $quote;
+	$page = $quote . 'page' . $quote;
+	$app = $quote . 'app' . $quote;
+	$putsCol = $quote . 'puts' . $quote;
+	$fmt = $quote . $prefix . 'formats' . $quote;
+	$sp = $quote . 'space_id' . $quote;
+	$format = $quote . 'format' . $quote;
+	$db->exec("CREATE TABLE IF NOT EXISTS $puts ($day CHAR(10) NOT NULL, $proto INT NOT NULL, $page VARCHAR(40) NOT NULL, $app VARCHAR(10) NOT NULL, $putsCol BIGINT NOT NULL DEFAULT 0, PRIMARY KEY ($day, $proto, $page, $app))$charset");
+	$db->exec("CREATE TABLE IF NOT EXISTS $fmt ($sp CHAR(32) NOT NULL PRIMARY KEY, $format INT NOT NULL)$charset");
+}
+
+// Pull the protocol, page build and app build out of a request, defaulting bad or missing values to unknown.
+function bstimer_sync_client_info(array $post): array
+{
+	$proto = preg_match('/^\d{1,6}$/', (string)($post['proto'] ?? '')) ? (int)$post['proto'] : 0;
+	$page = preg_match('/^[0-9A-Za-z._-]{1,40}$/', (string)($post['page'] ?? '')) ? (string)$post['page'] : '';
+	$app = preg_match('/^\d{1,10}$/', (string)($post['app'] ?? '')) ? (string)$post['app'] : '';
+	return ['proto' => $proto, 'page' => $page, 'app' => $app];
+}
+
+// The data format an account has written so far (0 when it has written nothing).
+function bstimer_sync_space_format(PDO $db, array $t, string $space): int
+{
+	$stmt = $db->prepare("SELECT format FROM " . $t['formats'] . " WHERE space_id = ?");
+	$stmt->execute([$space]);
+	$v = $stmt->fetchColumn();
+	return ($v === false || $v === null) ? 0 : (int)$v;
+}
+
+// Raise an account's format to a higher one; never lowers it.
+function bstimer_sync_raise_format(PDO $db, array $t, string $space, int $format): void
+{
+	$current = bstimer_sync_space_format($db, $t, $space);
+	if ($current === 0) {
+		$stmt = $db->prepare("INSERT INTO " . $t['formats'] . " (space_id, format) VALUES (?, ?)");
+		$stmt->execute([$space, $format]);
+	} elseif ($format > $current) {
+		$stmt = $db->prepare("UPDATE " . $t['formats'] . " SET format = ? WHERE space_id = ? AND format < ?");
+		$stmt->execute([$format, $space, $format]);
+	}
+}
+
+// Count one accepted put for the day, protocol, page and app; a failure here never fails the sync.
+function bstimer_sync_count_put(PDO $db, array $t, array $info, int $now): void
+{
+	try {
+		$day = gmdate('Y-m-d', $now);
+		$stmt = $db->prepare("UPDATE " . $t['page_puts'] . " SET puts = puts + 1 WHERE day = ? AND proto = ? AND page = ? AND app = ?");
+		$stmt->execute([$day, $info['proto'], $info['page'], $info['app']]);
+		if ($stmt->rowCount() === 0) {
+			$ins = $db->prepare("INSERT INTO " . $t['page_puts'] . " (day, proto, page, app, puts) VALUES (?, ?, ?, ?, 1)");
+			try {
+				$ins->execute([$day, $info['proto'], $info['page'], $info['app']]);
+			} catch (Throwable $e) {
+				// another request inserted the row meanwhile: count it there instead
+				$stmt->execute([$day, $info['proto'], $info['page'], $info['app']]);
+			}
+		}
+	} catch (Throwable $e) {
+		// a counter must never fail a sync
+	}
 }
 
 // ---- small queries ----
@@ -169,6 +244,8 @@ function bstimer_sync_tables(PDO $db, string $prefix): array
 		'versions' => $quote . $prefix . 'versions' . $quote,
 		'slices' => $quote . $prefix . 'slices' . $quote,
 		'apple' => $quote . $prefix . 'apple' . $quote,
+		'page_puts' => $quote . $prefix . 'page_puts' . $quote,
+		'formats' => $quote . $prefix . 'formats' . $quote,
 	];
 }
 
@@ -636,6 +713,7 @@ function bstimer_sync(array $post, PDO $db, array $opts = [], ?int $now = null):
 	$sessionDays = (int)($opts['session_days'] ?? 180);
 	$client = (string)($opts['client'] ?? '');
 	$appAudience = (string)($opts['apple_app_audience'] ?? '');
+	$maxFormat = (int)($opts['max_format'] ?? 0);
 	$limits = (array)($opts['rate_limits'] ?? []) + ['create' => [20, 3600], 'login' => [60, 3600], 'write' => [1200, 3600]];
 
 	try {
@@ -741,6 +819,11 @@ function bstimer_sync(array $post, PDO $db, array $opts = [], ?int $now = null):
 		if ($space === null) {
 			return BSTIMER_SYNC_UNAUTH;
 		}
+		$clientInfo = bstimer_sync_client_info($post);
+		if (in_array($action, ['put', 'upload_slices', 'restore'], true)
+			&& $clientInfo['proto'] < bstimer_sync_space_format($db, $t, $space)) {
+			return '{"retcode":426,"reason":"update required"}';
+		}
 
 		// add_code: another code for this space (e.g. for the iOS app's server copy)
 		if ($action === 'add_code') {
@@ -755,7 +838,7 @@ function bstimer_sync(array $post, PDO $db, array $opts = [], ?int $now = null):
 		if ($action === 'delete_space') {
 			bstimer_sync_apple_revoke_space($db, $t, $space, $opts['apple_revoke'] ?? null);
 			$db->beginTransaction();
-			foreach (['versions', 'slices', 'keys', 'apple'] as $name) {
+			foreach (['versions', 'slices', 'keys', 'apple', 'formats'] as $name) {
 				$db->prepare("DELETE FROM " . $t[$name] . " WHERE space_id = ?")->execute([$space]);
 			}
 			$db->commit();
@@ -873,6 +956,11 @@ function bstimer_sync(array $post, PDO $db, array $opts = [], ?int $now = null):
 		}
 
 		if ($action === 'put') {
+			$formatRaw = (string)($post['format'] ?? '0');
+			$format = preg_match('/^\d{1,6}$/', $formatRaw) ? (int)$formatRaw : -1;
+			if ($format < 0 || $format > $maxFormat || $format > $clientInfo['proto']) {
+				return BSTIMER_SYNC_BAD;
+			}
 			$expected = (int)($post['expected'] ?? 0);
 			$manifest = (string)($post['manifest'] ?? '');
 			if (strlen($manifest) > $maxManifestBytes) {
@@ -967,6 +1055,10 @@ function bstimer_sync(array $post, PDO $db, array $opts = [], ?int $now = null):
 				}
 				return BSTIMER_SYNC_SERVER;
 			}
+			if ($format > 0) {
+				bstimer_sync_raise_format($db, $t, $space, $format);
+			}
+			bstimer_sync_count_put($db, $t, $clientInfo, $now);
 			bstimer_sync_prune($db, $t, $space, $now, $keepRecent, $keepDays);
 			return json_encode(['retcode' => 0, 'version' => $expected + 1]);
 		}

@@ -96,22 +96,57 @@ var bsSync = execMain(function() {
 		});
 	}
 
-	// Removes every key that starts with prefix and isn't in keep ({suffix: true}); resolves once
-	// committed. Keys are collected with a key cursor (no values read) and deleted in the same
-	// transaction: a key-only cursor can't delete its own record.
-	function kvPrune(prefix, keep) {
+	// Read a key, but unlike kvGet a read error is an error (private browsing still resolves the fallback).
+	function kvGetStrict(key) {
 		if (!kvAvailable || !kvDb) {
+			return Promise.resolve(kvFallback[key]);
+		}
+		return new Promise(function(resolve, reject) {
+			var settled = false;
+			var tx = kvDb.transaction('kv', 'readonly');
+			var req = tx.objectStore('kv').get(key);
+			req.onsuccess = function() {
+				if (settled) { return; }
+				settled = true;
+				resolve(req.result);
+			};
+			req.onerror = function() {
+				if (settled) { return; }
+				settled = true;
+				reject(new Error('could not read sync state: ' + key));
+			};
+			tx.onerror = function() {
+				if (settled) { return; }
+				settled = true;
+				reject(new Error('could not read sync state: ' + key));
+			};
+			tx.onabort = function() {
+				if (settled) { return; }
+				settled = true;
+				reject(new Error('could not read sync state: ' + key));
+			};
+		});
+	}
+
+	// Remove every key that starts with prefix whose rest is not in keep ({suffix: true}); stillValid,
+	// when given and returning false, stops before the next batch. Resolves when done or stopped.
+	function kvPrune(prefix, keep, stillValid) {
+		if (!kvAvailable || !kvDb) {
+			var toDelete = [];
 			for (var k in kvFallback) {
 				if (Object.prototype.hasOwnProperty.call(kvFallback, k) && k.indexOf(prefix) === 0 && !keep[k.substring(prefix.length)]) {
-					delete kvFallback[k];
+					toDelete.push(k);
 				}
+			}
+			for (var i = 0; i < toDelete.length; i++) {
+				delete kvFallback[toDelete[i]];
 			}
 			return Promise.resolve();
 		}
 		return new Promise(function(resolve, reject) {
-			var tx = kvDb.transaction('kv', 'readwrite');
+			var toDelete = [];
+			var tx = kvDb.transaction('kv', 'readonly');
 			var store = tx.objectStore('kv');
-			// only the keys with the prefix ('\uffff' sorts after every character used in them)
 			var range = (typeof IDBKeyRange !== 'undefined') ? IDBKeyRange['bound'](prefix, prefix + '\uffff') : undefined;
 			var req = range ? store['openKeyCursor'](range) : store['openKeyCursor']();
 			req.onsuccess = function() {
@@ -121,14 +156,55 @@ var bsSync = execMain(function() {
 				}
 				var key = String(cursor['key']);
 				if (key.indexOf(prefix) === 0 && !keep[key.substring(prefix.length)]) {
-					store['delete'](cursor['key']);
+					toDelete.push(key);
 				}
 				cursor['continue']();
 			};
-			tx.oncomplete = function() { resolve(); };
-			tx.onerror = function() { reject(tx.error); };
-			tx.onabort = function() { reject(tx.error || new Error('IndexedDB prune aborted')); };
+			tx.oncomplete = function() {
+				var i = 0;
+				function nextBatch() {
+					if (stillValid && !stillValid()) {
+						resolve();
+						return;
+					}
+					if (i >= toDelete.length) {
+						resolve();
+						return;
+					}
+					var batch = toDelete.slice(i, i + 200);
+					i += batch.length;
+					var dtx = kvDb.transaction('kv', 'readwrite');
+					var dstore = dtx.objectStore('kv');
+					for (var j = 0; j < batch.length; j++) {
+						dstore['delete'](batch[j]);
+					}
+					dtx.oncomplete = function() { nextBatch(); };
+					dtx.onerror = function() { reject(dtx.error || new Error('IndexedDB prune failed')); };
+					dtx.onabort = function() { reject(dtx.error || new Error('IndexedDB prune failed')); };
+				}
+				nextBatch();
+			};
+			tx.onerror = function() { reject(tx.error || new Error('IndexedDB prune failed')); };
+			tx.onabort = function() { reject(tx.error || new Error('IndexedDB prune failed')); };
 		});
+	}
+
+	var SYNC_PROTO = 1; // the sync protocol: bump only when the synced data format changes
+
+	// What this device reports to the server: the protocol, the page version and the app version.
+	function syncClient() {
+		var page = '';
+		if (typeof CSTIMER_VERSION === 'string' && /^[0-9A-Za-z._-]{1,40}$/.test(CSTIMER_VERSION)) {
+			page = CSTIMER_VERSION;
+		}
+		var app = '';
+		if (typeof navigator !== 'undefined' && typeof navigator.userAgent === 'string') {
+			var m = navigator.userAgent.match(/bsTimer\/(\d{1,10})/);
+			if (m) {
+				app = m[1];
+			}
+		}
+		return { 'proto': SYNC_PROTO, 'page': page, 'app': app };
 	}
 
 	// Marker
@@ -265,9 +341,10 @@ var bsSync = execMain(function() {
 			'cacheSet': function(h, d) {
 				return kvSet('slice:' + h, d);
 			},
-			'cachePrune': function(keep) {
-				return kvPrune('slice:', keep);
+			'cachePrune': function(keep, stillValid) {
+				return kvPrune('slice:', keep, stillValid);
 			},
+			'client': syncClient,
 			'credential': function() {
 				return cred;
 			},
@@ -486,7 +563,8 @@ var bsSync = execMain(function() {
 	}
 
 	function loadState(name) {
-		return Promise.all([kvGet(stateKey(name)), kvGet('mark')]).then(function(r) {
+		// a read error must not look like a first sync (that would bring deleted solves back)
+		return Promise.all([kvGetStrict(stateKey(name)), kvGetStrict('mark')]).then(function(r) {
 			var st = r[0];
 			currentMark = r[1] || (st && st['marker']) || null;
 			return st;
@@ -1407,6 +1485,9 @@ var bsSync = execMain(function() {
 			return savePrefs().then(function() {
 				if (run['reload']) {
 					reload();
+				} else if (transports['server'] && transports['server']['cleanCache']) {
+					// the merge base is saved: now clean the slice cache, without holding up anything
+					transports['server']['cleanCache']().catch(function() {});
 				}
 				return result;
 			});

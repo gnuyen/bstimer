@@ -302,7 +302,7 @@ test('a linked answer for an account the page has since switched away from is ig
 	await x.t.checkLinked();
 	assert.deepEqual(seen, [], 'checkLinked');
 	x.cred = { code: 'AAAA' };
-	await x.t.get();
+	await assert.rejects(x.t.get(), /sync code changed/, 'the read fails instead of answering for the other account');
 	assert.deepEqual(seen, [], 'get');
 	x.cred = { code: 'AAAA' };
 	const steady = (params) => Promise.resolve({ retcode: 0, linked: true, version: 0 });
@@ -314,80 +314,12 @@ test('a linked answer for an account the page has since switched away from is ig
 
 
 // ---------- the slice cache stays the size of the synced copy ----------
-// Every put makes a new last slice, so without pruning the cache keeps every old version forever.
+// Every put makes a new last slice, so without cleaning the cache keeps every old version. A sync
+// only notes which slices the account's copy uses (after a read or an accepted write); the page
+// runs cleanCache() once the sync has finished and saved its merge base.
 
-function pruning(srv) {
-	const x = transport(srv, {});
-	x.prunes = 0;
-	x.t = ctx.syncServer.create({
-		post: srv.post,
-		sha256: (s) => crypto.createHash('sha256').update(s, 'utf8').digest('hex'),
-		compress: (s) => ctx.LZString.compressToEncodedURIComponent(s),
-		decompress: (s) => ctx.LZString.decompressFromEncodedURIComponent(s),
-		cacheGet: (h) => Promise.resolve(x.cache[h]),
-		cacheSet: (h, d) => { x.cache[h] = d; return Promise.resolve(); },
-		cachePrune: (keep) => {
-			x.prunes++;
-			for (const h of Object.keys(x.cache)) if (!keep[h]) delete x.cache[h];
-			return Promise.resolve();
-		},
-		credential: () => x.cred,
-		setCredential: (c) => { x.cred = c; return Promise.resolve(); },
-	});
-	return x;
-}
-const manifestHashes = async (srv, cred) => {
-	const y = transport(srv); y.cred = cred;
-	const head = await srv.post({ action: 'head', code: cred.code });
-	const m = JSON.parse(head.manifest);
-	return Object.values(m.sessions).flatMap((s) => s.slices).sort();
-};
-
-test('after a put, the cache holds only the slices of the copy just written', async () => {
-	const srv = server(); const x = pruning(srv);
-	await x.t.createCode();
-	const snap = snapshot(1500);
-	let r = await x.t.put(snap, null);
-	snap.sessions.u1.solves.push(solve(9000));       // a new solve: a new last slice
-	r = await x.t.put(snap, r.tag);
-	assert.ok(r.ok);
-	assert.deepEqual(Object.keys(x.cache).sort(), await manifestHashes(srv, x.cred), 'the old last slice is gone');
-});
-
-test('after a get, the cache holds only the slices of the copy just read', async () => {
-	const srv = server(); const x = pruning(srv);
-	await x.t.createCode();
-	await x.t.put(snapshot(1500), null);
-	x.cache['0'.repeat(64)] = 'left over from an older copy';
-	await x.t.get();
-	assert.deepEqual(Object.keys(x.cache).sort(), await manifestHashes(srv, x.cred));
-	assert.ok(x.prunes >= 1);
-});
-
-test('a prune that fails does not fail the sync', async () => {
-	const srv = server(); const x = pruning(srv);
-	await x.t.createCode();
-	x.t = ctx.syncServer.create({
-		post: srv.post,
-		sha256: (s) => crypto.createHash('sha256').update(s, 'utf8').digest('hex'),
-		compress: (s) => ctx.LZString.compressToEncodedURIComponent(s),
-		decompress: (s) => ctx.LZString.decompressFromEncodedURIComponent(s),
-		cacheGet: (h) => Promise.resolve(x.cache[h]),
-		cacheSet: (h, d) => { x.cache[h] = d; return Promise.resolve(); },
-		cachePrune: () => Promise.reject(new Error('storage busy')),
-		credential: () => x.cred,
-		setCredential: (c) => { x.cred = c; return Promise.resolve(); },
-	});
-	const r = await x.t.put(snapshot(5), null);
-	assert.ok(r.ok);
-	const got = await x.t.get();
-	assert.equal(got.data.sessions.u1.solves.length, 5);
-});
-
-
-// A transport whose cache can be told to fail, or whose prune can hang.
 function cached(srv, opts = {}) {
-	const x = { cache: {}, cred: null, prunes: [] };
+	const x = { cache: {}, cred: null, prunes: [], valid: [] };
 	x.t = ctx.syncServer.create(Object.assign({
 		post: srv.post,
 		sha256: (s) => crypto.createHash('sha256').update(s, 'utf8').digest('hex'),
@@ -399,20 +331,85 @@ function cached(srv, opts = {}) {
 			x.cache[h] = d;
 			return Promise.resolve();
 		},
-		cachePrune: (keep) => {
+		cachePrune: (keep, stillValid) => {
 			x.prunes.push(Object.keys(keep).length);
-			if (x.hang) { return new Promise(() => {}); }
-			for (const h of Object.keys(x.cache)) { if (!keep[h]) { delete x.cache[h]; } }
+			x.valid.push(stillValid);
+			if (x.pruneFails) { return Promise.reject(new Error('storage busy')); }
+			for (const h of Object.keys(x.cache)) { if (!keep[h] && (!stillValid || stillValid())) { delete x.cache[h]; } }
 			return Promise.resolve();
 		},
 		credential: () => x.cred,
 		setCredential: (c) => { x.cred = c; return Promise.resolve(); },
-		pruneTimeoutMs: 200,
 	}, opts));
 	return x;
 }
+const manifestHashes = async (srv, cred) => {
+	const head = await srv.post({ action: 'head', code: cred.code });
+	const m = JSON.parse(head.manifest);
+	return [...new Set(Object.values(m.sessions).flatMap((s) => s.slices))].sort();
+};
 
-test('a full cache does not stop an upload or a download (the cache is only a copy)', async () => {
+test('a get or put never cleans the cache itself; cleanCache() afterwards keeps only the copy just written', async () => {
+	const srv = server(); const x = cached(srv);
+	await x.t.createCode();
+	const snap = snapshot(1500);
+	let r = await x.t.put(snap, null);
+	snap.sessions.u1.solves.push(solve(9000));        // a new solve: a new last slice
+	r = await x.t.put(snap, r.tag);
+	assert.ok(r.ok);
+	assert.equal(x.prunes.length, 0, 'the sync itself deleted nothing');
+	assert.equal(Object.keys(x.cache).length, 3, 'the old last slice is still there');
+	await x.t.cleanCache();
+	assert.deepEqual(Object.keys(x.cache).sort(), await manifestHashes(srv, x.cred), 'now only the current slices');
+});
+
+test('cleanCache() after a get keeps the slices of the copy just read', async () => {
+	const srv = server(); const x = cached(srv);
+	await x.t.createCode();
+	await x.t.put(snapshot(1500), null);
+	x.cache['0'.repeat(64)] = 'left over from an older copy';
+	await x.t.get();
+	await x.t.cleanCache();
+	assert.deepEqual(Object.keys(x.cache).sort(), await manifestHashes(srv, x.cred));
+});
+
+test('cleanCache() does nothing unless a read or write succeeded, and only once', async () => {
+	const srv = server(); const x = cached(srv);
+	await x.t.cleanCache();
+	assert.equal(x.prunes.length, 0, 'nothing read or written yet');
+	await x.t.createCode();
+	const other = cached(srv); other.cred = x.cred;
+	await other.t.put(snapshot(5), null);             // another device wrote first
+	const c = await x.t.put(snapshot(7), null);       // so this one conflicts
+	assert.ok(c.conflict);
+	await x.t.cleanCache();
+	assert.equal(x.prunes.length, 0, 'a conflict tells nothing about which slices are current');
+	await x.t.get();
+	await x.t.cleanCache();
+	await x.t.cleanCache();
+	assert.equal(x.prunes.length, 1, 'one cleanup per successful sync');
+});
+
+test('cleanCache() after the sync code changed does nothing; a newer sync makes an older cleanup stop', async () => {
+	const srv = server(); const x = cached(srv);
+	await x.t.createCode();
+	await x.t.put(snapshot(5), null);
+	const b = cached(srv); await b.t.createCode();
+	x.cred = b.cred;                                  // another account now
+	await x.t.cleanCache();
+	assert.equal(x.prunes.length, 0, 'not cleaned for the wrong account');
+	await x.t.get();                                  // reads account B (empty)
+	x.pruneFails = false;
+	const job = x.t.cleanCache();
+	await job;
+	assert.equal(typeof x.valid[0], 'function', 'the cleanup can ask whether it is still wanted');
+	await x.t.put(snapshot(3), null);                 // a newer sync of B
+	assert.equal(x.valid[0](), false, 'the older cleanup stops');
+	x.cred = { code: 'SOMEONE-ELSE' };
+	assert.equal(x.valid[0](), false);
+});
+
+test('a cleanup that fails does not matter, and a full cache does not stop an upload or a download', async () => {
 	const srv = server(); const x = cached(srv);
 	await x.t.createCode();
 	x.full = true;                                    // the device's storage is full
@@ -420,6 +417,8 @@ test('a full cache does not stop an upload or a download (the cache is only a co
 	assert.ok(r.ok, 'uploaded');
 	const got = await x.t.get();
 	assert.equal(got.data.sessions.u1.solves.length, 1500, 'and read back');
+	x.pruneFails = true;
+	await x.t.cleanCache();                           // resolves
 	const other = cached(srv); other.cred = x.cred;
 	assert.equal((await other.t.get()).data.sessions.u1.solves.length, 1500, 'another device has it');
 });
@@ -430,18 +429,93 @@ test('an empty server space (a new code, or after "Delete synced data") empties 
 	x.cache['a'.repeat(64)] = 'from the old account';
 	x.cache['b'.repeat(64)] = 'from the old account';
 	assert.equal(await x.t.get(), null);
+	await x.t.cleanCache();
 	assert.deepEqual(Object.keys(x.cache), [], 'nothing left from before');
 });
 
-test('a prune that never finishes does not hold up a sync', async () => {
+// ---------- which page is syncing, and "update required" ----------
+
+test('every request says which page and app build is syncing', async () => {
+	const srv = server(); const x = cached(srv, { client: () => ({ proto: 1, page: '2026.12.16', app: '41' }) });
+	await x.t.createCode();
+	await x.t.put(snapshot(1500), null);
+	await x.t.get();
+	await x.t.versions();
+	await x.t.checkLinked();
+	assert.ok(srv.calls.length >= 6);
+	for (const c of srv.calls) {
+		assert.deepEqual([c.proto, c.page, c.app], ['1', '2026.12.16', '41'], c.action);
+	}
+});
+
+test('without a client dependency (older callers) requests carry no version, as deployed pages send', async () => {
 	const srv = server(); const x = cached(srv);
 	await x.t.createCode();
-	x.hang = true;
-	const t0 = Date.now();
-	const r = await x.t.put(snapshot(5), null);
-	assert.ok(r.ok);
+	await x.t.put(snapshot(5), null);
+	for (const c of srv.calls) { assert.equal(c.proto, undefined, c.action); }
+});
+
+test('a server that says "update required" (426) stops the sync with a message to reload', async () => {
+	const srv = server(); const x = cached(srv);
+	await x.t.createCode();
+	await x.t.put(snapshot(5), null);
+	let refuse = ['missing', 'upload_slices', 'put'];     // the server refuses this page's writes
+	const y = cached({ post: (p) => (refuse.includes(p.action) ? Promise.resolve({ retcode: 426, reason: 'update required' }) : srv.post(p)) });
+	y.cred = x.cred;
+	const got = await y.t.get();
+	await assert.rejects(y.t.put(snapshot(6), got.tag), /out of date.*reload/i);
+	refuse = ['head', 'get_slices'];                      // and, for a format it can't read, its reads
+	await assert.rejects(y.t.get(), /out of date.*reload/i);
+});
+
+// ---------- the sync code changing while a sync runs ----------
+
+test('a get whose sync code changed while it ran fails instead of returning the other account', async () => {
+	const srv = server();
+	const a = transport(srv); await a.t.createCode(); await a.t.put(snapshot(5), null);
+	const b = transport(srv); await b.t.createCode();
+	const x = transport(srv);
+	x.cred = a.cred;
+	const post = srv.post;
+	x.t = ctx.syncServer.create({
+		post: (params) => post(params).then((r) => { if (params.action === 'head') { x.cred = b.cred; } return r; }), // switched meanwhile
+		sha256: (s) => crypto.createHash('sha256').update(s, 'utf8').digest('hex'),
+		compress: (s) => ctx.LZString.compressToEncodedURIComponent(s),
+		decompress: (s) => ctx.LZString.decompressFromEncodedURIComponent(s),
+		cacheGet: () => Promise.resolve(undefined), cacheSet: () => Promise.resolve(),
+		credential: () => x.cred, setCredential: (c) => { x.cred = c; return Promise.resolve(); },
+	});
+	await assert.rejects(x.t.get(), /sync code changed/);
+});
+
+test("a put after the sync code changed is refused, and the new account isn't written", async () => {
+	const srv = server();
+	const a = transport(srv); await a.t.createCode(); await a.t.put(snapshot(5), null);
+	const b = transport(srv); await b.t.createCode(); await b.t.put(snapshot(3, 'B'), null);
+	const x = transport(srv);
+	x.cred = a.cred;
 	const got = await x.t.get();
-	assert.equal(got.data.sessions.u1.solves.length, 5);
-	assert.ok(Date.now() - t0 < 5000, `took ${Date.now() - t0} ms`);
-	assert.equal(x.prunes.length, 2, 'it was tried both times');
+	x.cred = b.cred;                                   // "Use a sync code" pressed meanwhile
+	await assert.rejects(x.t.put(snapshot(9), got.tag), /sync code changed/);
+	const check = transport(srv); check.cred = b.cred;
+	assert.equal((await check.t.get()).data.sessions.u1.solves.length, 3, 'account B unchanged');
+});
+
+
+test('a sync code changing during an upload stops it before anything is written to the new account', async () => {
+	const srv = server();
+	const a = transport(srv); await a.t.createCode(); await a.t.put(snapshot(5), null);
+	const b = transport(srv); await b.t.createCode(); await b.t.put(snapshot(3, 'B'), null);
+	const x = transport(srv);
+	x.cred = a.cred;
+	const got = await x.t.get();
+	const post = srv.post;
+	const y = cached({ post: (p) => post(p).then((r) => { if (p.action === 'missing') { y.cred = b.cred; } return r; }) });
+	y.cred = a.cred;
+	const got2 = await y.t.get();
+	const big = snapshot(1500);
+	await assert.rejects(y.t.put(big, got2.tag), /sync code changed/);
+	const check = transport(srv); check.cred = b.cred;
+	assert.equal((await check.t.get()).data.sessions.u1.solves.length, 3, 'account B unchanged');
+	void got;
 });

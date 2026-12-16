@@ -20,11 +20,26 @@ var syncServer = (function() {
 			return params;
 		}
 
+		// Every request says which sync protocol, page build and app build sends it (none for
+		// older callers, as deployed pages send none).
+		function post(params) {
+			var client = deps['client'] ? deps['client']() : null;
+			if (client) {
+				params['proto'] = String(client['proto']);
+				params['page'] = String(client['page'] || '');
+				params['app'] = String(client['app'] || '');
+			}
+			return deps['post'](params);
+		}
+
 		// Post and reject on a non-zero retcode.
 		function call(params) {
-			return deps['post'](auth(params)).then(function(reply) {
+			return post(auth(params)).then(function(reply) {
 				if (reply['retcode'] === 0) {
 					return reply;
+				}
+				if (reply['retcode'] === 426) {
+					throw new Error('This page is out of date: reload to update');
 				}
 				var reason = reply['reason'] ? ' ' + reply['reason'] : '';
 				throw new Error('server ' + reply['retcode'] + reason);
@@ -133,40 +148,6 @@ var syncServer = (function() {
 			return call({ 'action': 'upload_slices', 'slices': JSON.stringify(obj) });
 		}
 
-		// Keep the slice cache the size of the synced copy: every put makes a new last slice, and
-		// old ones are never read again. Optional (older callers), and a failure never fails a sync:
-		// the cache is only a copy of what the server has.
-		function prune(hashes) {
-			if (!deps['cachePrune']) {
-				return Promise.resolve();
-			}
-			var keep = {};
-			var i;
-			for (i = 0; i < hashes.length; i++) {
-				keep[hashes[i]] = true;
-			}
-			var timeout = deps['pruneTimeoutMs'];
-			if (typeof timeout !== 'number') {
-				timeout = 10000;
-			}
-			var timer = null;
-			var done = new Promise(function(resolve) {
-				timer = setTimeout(function() {
-					resolve();
-				}, timeout);
-				Promise.resolve().then(function() {
-					return deps['cachePrune'](keep);
-				}).then(function() {
-					clearTimeout(timer);
-					resolve();
-				}, function() {
-					clearTimeout(timer);
-					resolve();
-				});
-			});
-			return done;
-		}
-
 		function available() {
 			var cred = deps['credential']();
 			return !!(cred && (cred['code'] || cred['session']));
@@ -201,16 +182,25 @@ var syncServer = (function() {
 			});
 		}
 
+		// The credential of the last successful get, used to detect a sync code change before a put.
+		var lastRead = null;
+
+		// Tracks which slices the account's copy uses after a successful sync, so the page can
+		// clean the cache once the sync has finished and saved its merge base.
+		var armed = null;
+		var gen = 0;
+
 		function get() {
 			var asked = deps['credential']();
 			return call({ 'action': 'head' }).then(function(reply) {
-				if (sameCredential(asked, deps['credential']())) {
-					noteLinked(reply);
+				if (!sameCredential(asked, deps['credential']())) {
+					throw new Error('sync code changed');
 				}
+				noteLinked(reply);
 				if (reply['version'] === 0) {
-					return prune([]).then(function() {
-						return null;
-					});
+					lastRead = asked;
+					armed = { 'keep': [], 'cred': asked, 'gen': ++gen };
+					return null;
 				}
 				var manifest = JSON.parse(reply['manifest']);
 				var sessions = manifest['sessions'] || {};
@@ -257,7 +247,13 @@ var syncServer = (function() {
 							if (batch.length === 0) {
 								return;
 							}
+							if (!sameCredential(asked, deps['credential']())) {
+								throw new Error('sync code changed');
+							}
 							return call({ 'action': 'get_slices', 'hashes': batch.join(',') }).then(function(r) {
+								if (!sameCredential(asked, deps['credential']())) {
+									throw new Error('sync code changed');
+								}
 								var got = r['slices'] || {};
 								var k, d;
 								for (k = 0; k < batch.length; k++) {
@@ -292,14 +288,18 @@ var syncServer = (function() {
 						snapshot['sessions'][u] = { 'meta': meta, 'solves': arr };
 					}
 					var result = { 'data': snapshot, 'tag': String(reply['version']) };
-					return prune(hashes).then(function() {
-						return result;
-					});
+					lastRead = asked;
+					armed = { 'keep': hashes, 'cred': asked, 'gen': ++gen };
+					return result;
 				});
 			});
 		}
 
 		function put(snapshot, tag) {
+			var asked = deps['credential']();
+			if (lastRead && !sameCredential(lastRead, asked)) {
+				return Promise.reject(new Error('sync code changed'));
+			}
 			var built = buildSlices(snapshot);
 			var manifest = built['manifest'];
 			var slices = built['slices'];
@@ -320,44 +320,65 @@ var syncServer = (function() {
 						if (batch.length === 0) {
 							return;
 						}
-						return call({ 'action': 'missing', 'hashes': batch.join(',') });
-					}).then(function(r) {
-						var missing = r['missing'] || [];
-						var entries = [];
-						var k;
-						for (k = 0; k < missing.length; k++) {
-							entries.push({ 'hash': missing[k], 'data': slices[missing[k]] });
+						if (!sameCredential(asked, deps['credential']())) {
+							throw new Error('sync code changed');
 						}
-						var sb = sliceBatches(entries);
-						var up = Promise.resolve();
-						var m;
-						for (m = 0; m < sb.length; m++) {
-							(function(b) {
-								up = up.then(function() {
-									return uploadBatch(b);
-								});
-							})(sb[m]);
-						}
-						return up;
+						return call({ 'action': 'missing', 'hashes': batch.join(',') }).then(function(r) {
+							if (!sameCredential(asked, deps['credential']())) {
+								throw new Error('sync code changed');
+							}
+							var missing = r['missing'] || [];
+							var entries = [];
+							var k;
+							for (k = 0; k < missing.length; k++) {
+								entries.push({ 'hash': missing[k], 'data': slices[missing[k]] });
+							}
+							var sb = sliceBatches(entries);
+							var up = Promise.resolve();
+							var m;
+							for (m = 0; m < sb.length; m++) {
+								(function(b) {
+									up = up.then(function() {
+										if (!sameCredential(asked, deps['credential']())) {
+											throw new Error('sync code changed');
+										}
+										return uploadBatch(b).then(function() {
+											if (!sameCredential(asked, deps['credential']())) {
+												throw new Error('sync code changed');
+											}
+										});
+									});
+								})(sb[m]);
+							}
+							return up;
+						});
 					});
 				})(batches[i]);
 			}
 			return chain.then(function() {
+				if (!sameCredential(asked, deps['credential']())) {
+					throw new Error('sync code changed');
+				}
 				var params = {
 					'action': 'put',
 					'expected': String(tag ? Number(tag) : 0),
 					'manifest': JSON.stringify(manifest),
 					'slices': '{}'
 				};
-				return deps['post'](auth(params)).then(function(r) {
+				return post(auth(params)).then(function(r) {
+					if (!sameCredential(asked, deps['credential']())) {
+						throw new Error('sync code changed');
+					}
 					if (r['retcode'] === 0) {
 						var result = { 'ok': true, 'tag': String(r['version']) };
-						return prune(hashes).then(function() {
-							return result;
-						});
+						armed = { 'keep': hashes, 'cred': asked, 'gen': ++gen };
+						return result;
 					}
 					if (r['retcode'] === 409) {
 						return { 'conflict': true };
+					}
+					if (r['retcode'] === 426) {
+						throw new Error('This page is out of date: reload to update');
 					}
 					var reason = r['reason'] ? ' ' + r['reason'] : '';
 					throw new Error('server ' + r['retcode'] + reason);
@@ -377,12 +398,15 @@ var syncServer = (function() {
 				'version': String(version),
 				'expected': String(tag ? Number(tag) : 0)
 			};
-			return deps['post'](auth(params)).then(function(r) {
+			return post(auth(params)).then(function(r) {
 				if (r['retcode'] === 0) {
 					return { 'ok': true, 'tag': String(r['version']) };
 				}
 				if (r['retcode'] === 409) {
 					return { 'conflict': true };
+				}
+				if (r['retcode'] === 426) {
+					throw new Error('This page is out of date: reload to update');
 				}
 				var reason = r['reason'] ? ' ' + r['reason'] : '';
 				throw new Error('server ' + r['retcode'] + reason);
@@ -390,7 +414,8 @@ var syncServer = (function() {
 		}
 
 		function createCode() {
-			return deps['post']({ 'action': 'create' }).then(function(r) {
+			lastRead = null;
+			return post({ 'action': 'create' }).then(function(r) {
 				if (r['retcode'] !== 0) {
 					var reason = r['reason'] ? ' ' + r['reason'] : '';
 					throw new Error('server ' + r['retcode'] + reason);
@@ -414,7 +439,7 @@ var syncServer = (function() {
 			if (authCode) {
 				params['auth_code'] = authCode;
 			}
-			return deps['post'](params).then(function(r) {
+			return post(params).then(function(r) {
 				if (r['retcode'] !== 0) {
 					var reason = r['reason'] ? ' ' + r['reason'] : '';
 					throw new Error('server ' + r['retcode'] + reason);
@@ -424,6 +449,7 @@ var syncServer = (function() {
 					next['code'] = cred['code'];
 				}
 				return deps['setCredential'](next).then(function() {
+					lastRead = null;
 					// after the credential: a new credential forgets what was known about the old one
 					noteLinked(r);
 					return { 'created': r['created'] };
@@ -435,13 +461,31 @@ var syncServer = (function() {
 			var cred = deps['credential']();
 			var p;
 			if (cred && cred['session']) {
-				p = deps['post']({ 'action': 'logout', 'session': cred['session'] }).then(function() {}, function() {});
+				p = post({ 'action': 'logout', 'session': cred['session'] }).then(function() {}, function() {});
 			} else {
 				p = Promise.resolve();
 			}
 			return p.then(function() {
+				lastRead = null;
 				return deps['setCredential'](null);
 			});
+		}
+
+		// Called by the page once a sync has finished and saved its merge base: removes cached
+		// slices the account's copy no longer uses. Once per successful sync; never for another
+		// account; an older cleanup stops when a newer sync has run (stillValid). Never rejects.
+		function cleanCache() {
+			var job = armed;
+			armed = null;
+			if (!job || !deps['cachePrune']) { return Promise.resolve(); }
+			function stillValid() { return job['gen'] === gen && sameCredential(job['cred'], deps['credential']()); }
+			if (!stillValid()) { return Promise.resolve(); }
+			var keep = {};
+			var i;
+			for (i = 0; i < job['keep'].length; i++) { keep[job['keep'][i]] = true; }
+			return Promise.resolve().then(function() {
+				return deps['cachePrune'](keep, stillValid);
+			}).then(function() {}, function() {});
 		}
 
 		return {
@@ -458,17 +502,18 @@ var syncServer = (function() {
 			'loginApple': function(token, noCode, authCode) { return login('login_apple', token, noCode, authCode); },
 			// Delete everything the server keeps for this space, then forget the credential.
 			'deleteSpace': function() {
-				return deps['post'](auth({ 'action': 'delete_space' })).then(function(r) {
+				return post(auth({ 'action': 'delete_space' })).then(function(r) {
 					if (r['retcode'] !== 0) {
 						var reason = r['reason'] ? ' ' + r['reason'] : '';
 						throw new Error('server ' + r['retcode'] + reason);
 					}
+					lastRead = null;
 					return deps['setCredential'](null);
 				});
 			},
 			// Give the signed-in space a sync code too, and keep it with the session.
 			'addCode': function() {
-				return deps['post'](auth({ 'action': 'add_code' })).then(function(r) {
+				return post(auth({ 'action': 'add_code' })).then(function(r) {
 					if (r['retcode'] !== 0) {
 						throw new Error('server ' + r['retcode']);
 					}
@@ -478,7 +523,8 @@ var syncServer = (function() {
 					});
 				});
 			},
-			'logout': logout
+			'logout': logout,
+			'cleanCache': cleanCache
 		};
 	}
 

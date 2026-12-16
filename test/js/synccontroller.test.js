@@ -17,6 +17,11 @@ const ROOT = path.join(__dirname, '..', '..');
 const src = (f) => fs.readFileSync(path.join(ROOT, 'src', f), 'utf8');
 const APP_AUD = 'org.example.app';
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+async function waitFor(cond, what, ms = 5000) {
+	const end = Date.now() + ms;
+	while (!cond() && Date.now() < end) { await sleep(20); }
+	assert.ok(cond(), 'waited for ' + what);
+}
 
 // ---------- the real server ----------
 function server() {
@@ -24,7 +29,7 @@ function server() {
 	const calls = [];
 	let down = false;
 	let hang = false;
-	return {
+	const srv = {
 		db,
 		calls,
 		set down(v) { down = v; },
@@ -39,6 +44,7 @@ function server() {
 				return Promise.reject(new TypeError('Load failed'));
 			}
 			calls.push(params.action);
+			(srv.params || (srv.params = [])).push(params);
 			const out = execFileSync('php', [path.join(ROOT, 'test/php/sync_cli.php')],
 				{ input: JSON.stringify({ db, post: params, opts: { apple_app_audience: APP_AUD } }) });
 			const body = out.toString();
@@ -60,6 +66,7 @@ function server() {
 			`]);
 		},
 	};
+	return srv;
 }
 
 // ---------- a fake iCloud (the app's bsCloud bridge) ----------
@@ -99,9 +106,13 @@ function fakeIndexedDB(map) {
 				createObjectStore() {},
 				transaction() {
 					const tx = {};
-					let pending = 0, done = false;
+					let pending = 0, done = false, deletes = 0;
 					const settle = () => {
-						if (pending === 0 && !done) { done = true; setTimeout(() => { if (tx.oncomplete) tx.oncomplete(); }, 0); }
+						if (pending === 0 && !done) {
+							done = true;
+							if (deletes) { (map.txDeletes || (map.txDeletes = [])).push(deletes); }
+							setTimeout(() => { if (tx.oncomplete) tx.oncomplete(); }, 0);
+						}
 					};
 					const request = (fn) => {
 						const r = {};
@@ -110,9 +121,17 @@ function fakeIndexedDB(map) {
 						return r;
 					};
 					tx.objectStore = () => ({
-						get: (k) => request(() => copy(map.get(k))),
-						put: (v, k) => { map.set(k, copy(v)); return request(() => k); },
-						delete: (k) => { map.delete(k); return request(() => undefined); },
+						get: (k) => {
+							if (map.failGet && map.failGet(k)) { // a read error (IndexedDB can fail a request)
+								const r = {};
+								pending++;
+								setTimeout(() => { r.error = new Error('UnknownError'); if (r.onerror) r.onerror({ target: r }); pending--; settle(); }, 0);
+								return r;
+							}
+							return request(() => copy(map.get(k)));
+						},
+						put: (v, k) => { map.set(k, copy(v)); (map.log || (map.log = [])).push('put ' + k); return request(() => k); },
+						delete: (k) => { map.delete(k); deletes++; (map.log || (map.log = [])).push('delete ' + k); return request(() => undefined); },
 						openKeyCursor(range) {
 							const keys = Array.from(map.keys()).sort().filter((k) => !range || (k >= range.lower && k <= range.upper));
 							map.walked = (map.walked || 0) + keys.length;
@@ -181,6 +200,12 @@ function page(opts) {
 		$,
 		reloads: 0,
 	};
+	if (opts.ua) {
+		ctx.navigator = { userAgent: opts.ua };
+	}
+	if (opts.pageVersion) {
+		ctx.CSTIMER_VERSION = opts.pageVersion;
+	}
 	if (opts.kv) {
 		ctx.indexedDB = fakeIndexedDB(opts.kv);
 		ctx.IDBKeyRange = { bound: (lower, upper) => ({ lower, upper }) };
@@ -395,6 +420,7 @@ test('a server sync drops cached slices the synced copy no longer uses, and noth
 	await p.api.revealCode();                      // makes a server account and uploads
 	await p.idle();
 	assert.ok(srv.actions('put') >= 1, 'uploaded');
+	await waitFor(() => !kv.has(dead), 'the cleanup that follows the sync');
 	const sliceKeys = [...kv.keys()].filter((k) => k.startsWith('slice:'));
 	assert.ok(!kv.has(dead), 'the old slice is gone');
 	assert.ok(sliceKeys.length >= 1, `the current slices stay (${sliceKeys.length})`);
@@ -414,7 +440,92 @@ test('the cache cleanup walks only the slice keys, not the rest of the store', a
 	kv.walked = 0;
 	await p.api.revealCode();
 	await p.idle();
+	await waitFor(() => ![...kv.keys()].some((k) => k.startsWith('slice:' + '0'.repeat(10))), 'the cleanup');
 	const slices = [...kv.keys()].filter((k) => k.startsWith('slice:')).length;
 	assert.ok(kv.walked > 0 && kv.walked <= 50 + slices * 2, `walked ${kv.walked} keys for ${slices} slices`);
 	assert.equal([...kv.keys()].filter((k) => k.includes('-other-')).length, 60, 'the other keys stay');
+});
+
+
+test('a merge base that cannot be read stops the sync instead of acting like a first sync', async () => {
+	const srv = server();
+	const cloud = icloud(null);
+	const kv1 = new Map();
+	const p1 = page({ srv, cloud, kv: kv1 });
+	await p1.ready();
+	await p1.idle();
+	await p1.api.revealCode();                     // synced: the server and iCloud have the 30 solves
+	await p1.idle();
+	const p2 = page({ srv, cloud, kv: new Map() });  // the user's other device
+	await p2.ready();
+	await p2.idle();
+	await p2.api.syncNow('manual');
+	await p2.idle();
+	p2.solves().splice(0, 3);                      // deletes three solves there
+	await p2.api.syncNow('manual');
+	await p2.idle();
+	const puts = srv.actions('put') + cloud.puts;
+	kv1.failGet = (k) => k === 'state' || k === 'state:icloud' || k === 'mark';
+	await p1.api.syncNow('manual').catch(() => {});
+	await p1.idle();
+	assert.equal(srv.actions('put') + cloud.puts, puts, 'nothing written: the deleted solves are not brought back');
+	assert.equal(JSON.parse(cloud.data).sessions[Object.keys(JSON.parse(cloud.data).sessions)[0]].solves.length, 27);
+});
+
+
+test('the cache cleanup starts only after the merge base is saved, and deletes at most 200 keys at a time', async () => {
+	const srv = server();
+	const cloud = icloud(null);
+	const kv = new Map();
+	for (let i = 0; i < 450; i++) { kv.set('slice:' + String(i).padStart(64, '0'), 'dead'); }
+	const p = page({ srv, cloud, kv });
+	await p.ready();
+	await p.idle();
+	kv.log = [];
+	kv.txDeletes = [];
+	await p.api.revealCode();
+	await p.idle();
+	await waitFor(() => ![...kv.keys()].some((k) => k.startsWith('slice:' + '0'.repeat(20))), 'the cleanup');
+	const lastBase = kv.log.lastIndexOf('put state');
+	const firstDelete = kv.log.findIndex((x) => x.startsWith('delete slice:'));
+	assert.ok(lastBase >= 0 && firstDelete > lastBase, `base saved at ${lastBase}, first delete at ${firstDelete}`);
+	assert.ok(Math.max(...kv.txDeletes) <= 200, `deletes per transaction: ${kv.txDeletes}`);
+	assert.ok(kv.txDeletes.reduce((a, b) => a + b, 0) >= 450);
+});
+
+test('a missing merge base is still a first sync (only a read error stops it)', async () => {
+	const srv = server();
+	const cloud = icloud(null);
+	const p = page({ srv, cloud, kv: new Map() });
+	await p.ready();
+	await p.idle();
+	await p.api.revealCode();
+	await p.idle();
+	assert.ok(srv.actions('put') >= 1 && cloud.puts >= 1, 'a device with no base syncs');
+});
+
+test('the app page tells the server its sync protocol, page version and app build', async () => {
+	const srv = server();
+	const cloud = icloud(null);
+	const p = page({ srv, cloud, kv: new Map(), ua: 'Mozilla/5.0 (iPhone) AppleWebKit/605.1.15 bsTimer/41', pageVersion: '2026.12.16' });
+	await p.ready();
+	await p.idle();
+	await p.api.revealCode();
+	await p.idle();
+	assert.ok(srv.params.length >= 3);
+	for (const q of srv.params) {
+		assert.deepEqual([q.proto, q.page, q.app], ['1', '2026.12.16', '41'], q.action);
+	}
+});
+
+test('a website page with no known version still says its protocol', async () => {
+	const srv = server();
+	const code = srv.create();
+	const p = page({ srv, cloud: null, kv: new Map([['serverCred', { code }]]) });
+	await p.ready();
+	await p.idle();
+	await p.api.syncNow('manual');
+	await p.idle();
+	const q = srv.params.find((x) => x.action === 'head');
+	assert.deepEqual([q.proto, q.page, q.app], ['1', '', '']);
 });
