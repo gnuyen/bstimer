@@ -111,7 +111,9 @@ var bsSync = execMain(function() {
 		return new Promise(function(resolve, reject) {
 			var tx = kvDb.transaction('kv', 'readwrite');
 			var store = tx.objectStore('kv');
-			var req = store['openKeyCursor']();
+			// only the keys with the prefix ('\uffff' sorts after every character used in them)
+			var range = (typeof IDBKeyRange !== 'undefined') ? IDBKeyRange['bound'](prefix, prefix + '\uffff') : undefined;
+			var req = range ? store['openKeyCursor'](range) : store['openKeyCursor']();
 			req.onsuccess = function() {
 				var cursor = req.result;
 				if (!cursor) {

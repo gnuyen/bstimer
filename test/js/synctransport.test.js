@@ -12,7 +12,7 @@ const crypto = require('node:crypto');
 const { execFileSync } = require('node:child_process');
 
 const root = path.join(__dirname, '..', '..');
-const ctx = {};
+const ctx = { setTimeout, clearTimeout };
 ctx.self = ctx;
 vm.createContext(ctx);
 vm.runInContext(fs.readFileSync(path.join(root, 'src/js/lib/lzstring.js'), 'utf8') + ';this.LZString = LZString;', ctx);
@@ -382,4 +382,66 @@ test('a prune that fails does not fail the sync', async () => {
 	assert.ok(r.ok);
 	const got = await x.t.get();
 	assert.equal(got.data.sessions.u1.solves.length, 5);
+});
+
+
+// A transport whose cache can be told to fail, or whose prune can hang.
+function cached(srv, opts = {}) {
+	const x = { cache: {}, cred: null, prunes: [] };
+	x.t = ctx.syncServer.create(Object.assign({
+		post: srv.post,
+		sha256: (s) => crypto.createHash('sha256').update(s, 'utf8').digest('hex'),
+		compress: (s) => ctx.LZString.compressToEncodedURIComponent(s),
+		decompress: (s) => ctx.LZString.decompressFromEncodedURIComponent(s),
+		cacheGet: (h) => Promise.resolve(x.cache[h]),
+		cacheSet: (h, d) => {
+			if (x.full) { return Promise.reject(Object.assign(new Error('QuotaExceededError'), { name: 'QuotaExceededError' })); }
+			x.cache[h] = d;
+			return Promise.resolve();
+		},
+		cachePrune: (keep) => {
+			x.prunes.push(Object.keys(keep).length);
+			if (x.hang) { return new Promise(() => {}); }
+			for (const h of Object.keys(x.cache)) { if (!keep[h]) { delete x.cache[h]; } }
+			return Promise.resolve();
+		},
+		credential: () => x.cred,
+		setCredential: (c) => { x.cred = c; return Promise.resolve(); },
+		pruneTimeoutMs: 200,
+	}, opts));
+	return x;
+}
+
+test('a full cache does not stop an upload or a download (the cache is only a copy)', async () => {
+	const srv = server(); const x = cached(srv);
+	await x.t.createCode();
+	x.full = true;                                    // the device's storage is full
+	const r = await x.t.put(snapshot(1500), null);
+	assert.ok(r.ok, 'uploaded');
+	const got = await x.t.get();
+	assert.equal(got.data.sessions.u1.solves.length, 1500, 'and read back');
+	const other = cached(srv); other.cred = x.cred;
+	assert.equal((await other.t.get()).data.sessions.u1.solves.length, 1500, 'another device has it');
+});
+
+test('an empty server space (a new code, or after "Delete synced data") empties the slice cache', async () => {
+	const srv = server(); const x = cached(srv);
+	await x.t.createCode();
+	x.cache['a'.repeat(64)] = 'from the old account';
+	x.cache['b'.repeat(64)] = 'from the old account';
+	assert.equal(await x.t.get(), null);
+	assert.deepEqual(Object.keys(x.cache), [], 'nothing left from before');
+});
+
+test('a prune that never finishes does not hold up a sync', async () => {
+	const srv = server(); const x = cached(srv);
+	await x.t.createCode();
+	x.hang = true;
+	const t0 = Date.now();
+	const r = await x.t.put(snapshot(5), null);
+	assert.ok(r.ok);
+	const got = await x.t.get();
+	assert.equal(got.data.sessions.u1.solves.length, 5);
+	assert.ok(Date.now() - t0 < 5000, `took ${Date.now() - t0} ms`);
+	assert.equal(x.prunes.length, 2, 'it was tried both times');
 });

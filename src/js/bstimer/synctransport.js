@@ -31,6 +31,14 @@ var syncServer = (function() {
 			});
 		}
 
+		// The cache is only a copy of what the server has: a write that fails (a full disk)
+		// never fails a sync.
+		function cacheSet(h, d) {
+			return Promise.resolve().then(function() {
+				return deps['cacheSet'](h, d);
+			}).then(function() {}, function() {});
+		}
+
 		// Split a snapshot into compressed slices plus a manifest.
 		function buildSlices(snapshot) {
 			var sessions = snapshot['sessions'] || {};
@@ -137,9 +145,26 @@ var syncServer = (function() {
 			for (i = 0; i < hashes.length; i++) {
 				keep[hashes[i]] = true;
 			}
-			return Promise.resolve().then(function() {
-				return deps['cachePrune'](keep);
-			}).then(function() {}, function() {});
+			var timeout = deps['pruneTimeoutMs'];
+			if (typeof timeout !== 'number') {
+				timeout = 10000;
+			}
+			var timer = null;
+			var done = new Promise(function(resolve) {
+				timer = setTimeout(function() {
+					resolve();
+				}, timeout);
+				Promise.resolve().then(function() {
+					return deps['cachePrune'](keep);
+				}).then(function() {
+					clearTimeout(timer);
+					resolve();
+				}, function() {
+					clearTimeout(timer);
+					resolve();
+				});
+			});
+			return done;
 		}
 
 		function available() {
@@ -183,7 +208,9 @@ var syncServer = (function() {
 					noteLinked(reply);
 				}
 				if (reply['version'] === 0) {
-					return null;
+					return prune([]).then(function() {
+						return null;
+					});
 				}
 				var manifest = JSON.parse(reply['manifest']);
 				var sessions = manifest['sessions'] || {};
@@ -243,7 +270,7 @@ var syncServer = (function() {
 										throw new Error('slice ' + h + ' is corrupt');
 									}
 									data[h] = d;
-									deps['cacheSet'](h, d);
+									cacheSet(h, d);
 								}
 							});
 						});
@@ -282,7 +309,7 @@ var syncServer = (function() {
 			for (i = 0; i < hashes.length; i++) {
 				(function(h) {
 					chain = chain.then(function() {
-						return deps['cacheSet'](h, slices[h]);
+						return cacheSet(h, slices[h]);
 					});
 				})(hashes[i]);
 			}

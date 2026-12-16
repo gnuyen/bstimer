@@ -113,8 +113,9 @@ function fakeIndexedDB(map) {
 						get: (k) => request(() => copy(map.get(k))),
 						put: (v, k) => { map.set(k, copy(v)); return request(() => k); },
 						delete: (k) => { map.delete(k); return request(() => undefined); },
-						openKeyCursor() {
-							const keys = Array.from(map.keys()).sort();
+						openKeyCursor(range) {
+							const keys = Array.from(map.keys()).sort().filter((k) => !range || (k >= range.lower && k <= range.upper));
+							map.walked = (map.walked || 0) + keys.length;
 							let i = 0;
 							const r = {};
 							const step = () => {
@@ -182,6 +183,7 @@ function page(opts) {
 	};
 	if (opts.kv) {
 		ctx.indexedDB = fakeIndexedDB(opts.kv);
+		ctx.IDBKeyRange = { bound: (lower, upper) => ({ lower, upper }) };
 	}
 	ctx.window = ctx;
 	ctx.self = ctx;
@@ -398,4 +400,21 @@ test('a server sync drops cached slices the synced copy no longer uses, and noth
 	assert.ok(sliceKeys.length >= 1, `the current slices stay (${sliceKeys.length})`);
 	assert.deepEqual(kv.get('backups'), [{ at: 1, note: 'a backup that must stay' }], 'other data stays');
 	assert.ok(kv.has('debugCloud') && kv.has('prefs') && kv.has('serverCred') && kv.has('state'), `and so does sync's own state (${[...kv.keys()].filter((k) => !k.startsWith('slice:'))})`);
+});
+
+test('the cache cleanup walks only the slice keys, not the rest of the store', async () => {
+	const srv = server();
+	const cloud = icloud(null);
+	const kv = new Map();
+	for (let i = 0; i < 50; i++) { kv.set('slice:' + String(i).padStart(64, '0'), 'dead'); }
+	for (let i = 0; i < 30; i++) { kv.set('zz-other-' + i, 'not a slice'); kv.set('a-other-' + i, 'not a slice'); }
+	const p = page({ srv, cloud, kv });
+	await p.ready();
+	await p.idle();
+	kv.walked = 0;
+	await p.api.revealCode();
+	await p.idle();
+	const slices = [...kv.keys()].filter((k) => k.startsWith('slice:')).length;
+	assert.ok(kv.walked > 0 && kv.walked <= 50 + slices * 2, `walked ${kv.walked} keys for ${slices} slices`);
+	assert.equal([...kv.keys()].filter((k) => k.includes('-other-')).length, 60, 'the other keys stay');
 });
