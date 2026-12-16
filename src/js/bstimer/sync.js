@@ -96,6 +96,39 @@ var bsSync = execMain(function() {
 		});
 	}
 
+	// Removes every key that starts with prefix and isn't in keep ({suffix: true}); resolves once
+	// committed. Keys are collected with a key cursor (no values read) and deleted in the same
+	// transaction: a key-only cursor can't delete its own record.
+	function kvPrune(prefix, keep) {
+		if (!kvAvailable || !kvDb) {
+			for (var k in kvFallback) {
+				if (Object.prototype.hasOwnProperty.call(kvFallback, k) && k.indexOf(prefix) === 0 && !keep[k.substring(prefix.length)]) {
+					delete kvFallback[k];
+				}
+			}
+			return Promise.resolve();
+		}
+		return new Promise(function(resolve, reject) {
+			var tx = kvDb.transaction('kv', 'readwrite');
+			var store = tx.objectStore('kv');
+			var req = store['openKeyCursor']();
+			req.onsuccess = function() {
+				var cursor = req.result;
+				if (!cursor) {
+					return;
+				}
+				var key = String(cursor['key']);
+				if (key.indexOf(prefix) === 0 && !keep[key.substring(prefix.length)]) {
+					store['delete'](cursor['key']);
+				}
+				cursor['continue']();
+			};
+			tx.oncomplete = function() { resolve(); };
+			tx.onerror = function() { reject(tx.error); };
+			tx.onabort = function() { reject(tx.error || new Error('IndexedDB prune aborted')); };
+		});
+	}
+
 	// Marker
 	// Import detection: the sync state remembers a random mark that is also stored as a
 	// csTimer setting (bsSyncMark, never synced). csTimer's own import replaces the
@@ -229,6 +262,9 @@ var bsSync = execMain(function() {
 			},
 			'cacheSet': function(h, d) {
 				return kvSet('slice:' + h, d);
+			},
+			'cachePrune': function(keep) {
+				return kvPrune('slice:', keep);
 			},
 			'credential': function() {
 				return cred;

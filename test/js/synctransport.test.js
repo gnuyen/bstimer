@@ -311,3 +311,75 @@ test('a linked answer for an account the page has since switched away from is ig
 	await y.t.checkLinked();
 	assert.deepEqual(seen, [true], 'an answer for the same account is still passed on');
 });
+
+
+// ---------- the slice cache stays the size of the synced copy ----------
+// Every put makes a new last slice, so without pruning the cache keeps every old version forever.
+
+function pruning(srv) {
+	const x = transport(srv, {});
+	x.prunes = 0;
+	x.t = ctx.syncServer.create({
+		post: srv.post,
+		sha256: (s) => crypto.createHash('sha256').update(s, 'utf8').digest('hex'),
+		compress: (s) => ctx.LZString.compressToEncodedURIComponent(s),
+		decompress: (s) => ctx.LZString.decompressFromEncodedURIComponent(s),
+		cacheGet: (h) => Promise.resolve(x.cache[h]),
+		cacheSet: (h, d) => { x.cache[h] = d; return Promise.resolve(); },
+		cachePrune: (keep) => {
+			x.prunes++;
+			for (const h of Object.keys(x.cache)) if (!keep[h]) delete x.cache[h];
+			return Promise.resolve();
+		},
+		credential: () => x.cred,
+		setCredential: (c) => { x.cred = c; return Promise.resolve(); },
+	});
+	return x;
+}
+const manifestHashes = async (srv, cred) => {
+	const y = transport(srv); y.cred = cred;
+	const head = await srv.post({ action: 'head', code: cred.code });
+	const m = JSON.parse(head.manifest);
+	return Object.values(m.sessions).flatMap((s) => s.slices).sort();
+};
+
+test('after a put, the cache holds only the slices of the copy just written', async () => {
+	const srv = server(); const x = pruning(srv);
+	await x.t.createCode();
+	const snap = snapshot(1500);
+	let r = await x.t.put(snap, null);
+	snap.sessions.u1.solves.push(solve(9000));       // a new solve: a new last slice
+	r = await x.t.put(snap, r.tag);
+	assert.ok(r.ok);
+	assert.deepEqual(Object.keys(x.cache).sort(), await manifestHashes(srv, x.cred), 'the old last slice is gone');
+});
+
+test('after a get, the cache holds only the slices of the copy just read', async () => {
+	const srv = server(); const x = pruning(srv);
+	await x.t.createCode();
+	await x.t.put(snapshot(1500), null);
+	x.cache['0'.repeat(64)] = 'left over from an older copy';
+	await x.t.get();
+	assert.deepEqual(Object.keys(x.cache).sort(), await manifestHashes(srv, x.cred));
+	assert.ok(x.prunes >= 1);
+});
+
+test('a prune that fails does not fail the sync', async () => {
+	const srv = server(); const x = pruning(srv);
+	await x.t.createCode();
+	x.t = ctx.syncServer.create({
+		post: srv.post,
+		sha256: (s) => crypto.createHash('sha256').update(s, 'utf8').digest('hex'),
+		compress: (s) => ctx.LZString.compressToEncodedURIComponent(s),
+		decompress: (s) => ctx.LZString.decompressFromEncodedURIComponent(s),
+		cacheGet: (h) => Promise.resolve(x.cache[h]),
+		cacheSet: (h, d) => { x.cache[h] = d; return Promise.resolve(); },
+		cachePrune: () => Promise.reject(new Error('storage busy')),
+		credential: () => x.cred,
+		setCredential: (c) => { x.cred = c; return Promise.resolve(); },
+	});
+	const r = await x.t.put(snapshot(5), null);
+	assert.ok(r.ok);
+	const got = await x.t.get();
+	assert.equal(got.data.sessions.u1.solves.length, 5);
+});

@@ -219,6 +219,22 @@ storage.exportAll().then(function(o){ o["session" + idx] = o["session" + idx].sl
 var rq = indexedDB.open("bstimer-sync", 1);
 rq.onsuccess = function(){ var g = rq.result.transaction("kv").objectStore("kv").get("backups"); g.onsuccess = function(){ done(JSON.stringify((g.result || []).length)); }; };'''))
     check('a local backup was kept before applying', backups >= 1, backups)
+
+    # The slice cache keeps only the synced copy's slices, in Safari's real IndexedDB
+    # (a key cursor and deletes in one readwrite transaction).
+    stale = 'slice:' + 'e' * 64
+    js_async('''
+var rq = indexedDB.open("bstimer-sync", 1);
+rq.onsuccess = function(){ var tx = rq.result.transaction("kv", "readwrite"); tx.objectStore("kv").put("an old slice", arguments[0]); tx.oncomplete = function(){ done("ok"); }; };'''.replace('arguments[0]', json.dumps(stale)))
+    r = json.loads(js_async('bsSync.syncNow("manual").then(function(r){ done(JSON.stringify(r || {})); });'))
+    time.sleep(3)
+    wait_ready(180)
+    keys = json.loads(js_async('''
+var rq = indexedDB.open("bstimer-sync", 1);
+rq.onsuccess = function(){ var g = rq.result.transaction("kv").objectStore("kv").getAllKeys(); g.onsuccess = function(){ done(JSON.stringify(g.result)); }; };'''))
+    slices = [k for k in keys if k.startswith('slice:')]
+    check('a sync drops a cached slice the synced copy does not use (Safari IndexedDB)', stale not in keys and len(slices) >= 1, (r, slices[:5]))
+    check('and keeps the current slices and everything else', all(k in keys for k in ('prefs', 'serverCred', 'backups')), keys if len(keys) < 30 else len(keys))
 finally:
     wd('DELETE', S)
 

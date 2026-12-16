@@ -125,6 +125,23 @@ var syncServer = (function() {
 			return call({ 'action': 'upload_slices', 'slices': JSON.stringify(obj) });
 		}
 
+		// Keep the slice cache the size of the synced copy: every put makes a new last slice, and
+		// old ones are never read again. Optional (older callers), and a failure never fails a sync:
+		// the cache is only a copy of what the server has.
+		function prune(hashes) {
+			if (!deps['cachePrune']) {
+				return Promise.resolve();
+			}
+			var keep = {};
+			var i;
+			for (i = 0; i < hashes.length; i++) {
+				keep[hashes[i]] = true;
+			}
+			return Promise.resolve().then(function() {
+				return deps['cachePrune'](keep);
+			}).then(function() {}, function() {});
+		}
+
 		function available() {
 			var cred = deps['credential']();
 			return !!(cred && (cred['code'] || cred['session']));
@@ -247,7 +264,10 @@ var syncServer = (function() {
 						}
 						snapshot['sessions'][u] = { 'meta': meta, 'solves': arr };
 					}
-					return { 'data': snapshot, 'tag': String(reply['version']) };
+					var result = { 'data': snapshot, 'tag': String(reply['version']) };
+					return prune(hashes).then(function() {
+						return result;
+					});
 				});
 			});
 		}
@@ -304,7 +324,10 @@ var syncServer = (function() {
 				};
 				return deps['post'](auth(params)).then(function(r) {
 					if (r['retcode'] === 0) {
-						return { 'ok': true, 'tag': String(r['version']) };
+						var result = { 'ok': true, 'tag': String(r['version']) };
+						return prune(hashes).then(function() {
+							return result;
+						});
 					}
 					if (r['retcode'] === 409) {
 						return { 'conflict': true };

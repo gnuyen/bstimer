@@ -87,6 +87,58 @@ function icloud(code, delayMs) {
 // ---------- the page ----------
 // opts: { srv, cloud (fake iCloud or null for the website), policy: false to leave out
 // syncpolicy.js, policyOverrides, cred, prefs }
+// Just enough IndexedDB for sync.js's key-value store, kept in a Map: get, put, delete and a key
+// cursor; a transaction completes once every request in it has finished.
+function fakeIndexedDB(map) {
+	const copy = (v) => (v === undefined ? undefined : JSON.parse(JSON.stringify(v)));
+	return {
+		open() {
+			const req = {};
+			req.result = {
+				objectStoreNames: { contains: () => true },
+				createObjectStore() {},
+				transaction() {
+					const tx = {};
+					let pending = 0, done = false;
+					const settle = () => {
+						if (pending === 0 && !done) { done = true; setTimeout(() => { if (tx.oncomplete) tx.oncomplete(); }, 0); }
+					};
+					const request = (fn) => {
+						const r = {};
+						pending++;
+						setTimeout(() => { r.result = fn(); if (r.onsuccess) r.onsuccess({ target: r }); pending--; settle(); }, 0);
+						return r;
+					};
+					tx.objectStore = () => ({
+						get: (k) => request(() => copy(map.get(k))),
+						put: (v, k) => { map.set(k, copy(v)); return request(() => k); },
+						delete: (k) => { map.delete(k); return request(() => undefined); },
+						openKeyCursor() {
+							const keys = Array.from(map.keys()).sort();
+							let i = 0;
+							const r = {};
+							const step = () => {
+								pending++;
+								setTimeout(() => {
+									r.result = i < keys.length ? { key: keys[i], continue() { i++; step(); } } : null;
+									if (r.onsuccess) r.onsuccess({ target: r });
+									pending--;
+									settle();
+								}, 0);
+							};
+							step();
+							return r;
+						},
+					});
+					return tx;
+				},
+			};
+			setTimeout(() => req.onsuccess(), 0);
+			return req;
+		},
+	};
+}
+
 function page(opts) {
 	const handlers = { ready: [], doc: {}, win: {} };
 	const props = {
@@ -128,6 +180,9 @@ function page(opts) {
 		$,
 		reloads: 0,
 	};
+	if (opts.kv) {
+		ctx.indexedDB = fakeIndexedDB(opts.kv);
+	}
 	ctx.window = ctx;
 	ctx.self = ctx;
 	if (opts.cloud) {
@@ -319,4 +374,28 @@ test('a linked account found linked during a sync is not synced a second time ri
 	await p.idle();
 	assert.ok(heads >= 1 && puts >= 1, `the first automatic sync included the server (${srv.calls})`);
 	assert.equal(srv.actions('head'), heads, `and no second sync followed (${srv.calls})`);
+});
+
+
+// ---------- the server slice cache stays the size of the synced copy ----------
+
+test('a server sync drops cached slices the synced copy no longer uses, and nothing else', async () => {
+	const srv = server();
+	const cloud = icloud(null);
+	const kv = new Map();
+	const dead = 'slice:' + 'd'.repeat(64);
+	kv.set(dead, 'an old version of a slice');
+	kv.set('backups', [{ at: 1, note: 'a backup that must stay' }]);
+	kv.set('debugCloud', { data: '{}', tag: 't' });
+	const p = page({ srv, cloud, kv });
+	await p.ready();
+	await p.idle();
+	await p.api.revealCode();                      // makes a server account and uploads
+	await p.idle();
+	assert.ok(srv.actions('put') >= 1, 'uploaded');
+	const sliceKeys = [...kv.keys()].filter((k) => k.startsWith('slice:'));
+	assert.ok(!kv.has(dead), 'the old slice is gone');
+	assert.ok(sliceKeys.length >= 1, `the current slices stay (${sliceKeys.length})`);
+	assert.deepEqual(kv.get('backups'), [{ at: 1, note: 'a backup that must stay' }], 'other data stays');
+	assert.ok(kv.has('debugCloud') && kv.has('prefs') && kv.has('serverCred') && kv.has('state'), `and so does sync's own state (${[...kv.keys()].filter((k) => !k.startsWith('slice:'))})`);
 });
