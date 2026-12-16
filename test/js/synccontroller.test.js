@@ -529,3 +529,29 @@ test('a website page with no known version still says its protocol', async () =>
 	const q = srv.params.find((x) => x.action === 'head');
 	assert.deepEqual([q.proto, q.page, q.app], ['1', '', '']);
 });
+
+test('a sync that changes this device and reloads the page starts no cleanup (the reload would cut it off)', async () => {
+	const srv = server();
+	const cloud = icloud(null);
+	const kv1 = new Map();
+	const p1 = page({ srv, cloud, kv: kv1 });
+	await p1.ready();
+	await p1.idle();
+	await p1.api.revealCode();
+	await p1.idle();
+	const web = page({ srv, cloud: null, kv: new Map([['serverCred', { code: cloud.code }]]) }); // the website
+	await web.ready();
+	await web.idle();
+	await web.api.syncNow('manual');
+	await web.idle();
+	web.solves().splice(0, 2);
+	await web.api.syncNow('manual');
+	await web.idle();
+	kv1.set('slice:' + 'e'.repeat(64), 'old');
+	kv1.log = [];
+	await p1.api.syncNow('manual');                // iCloud has nothing new; the server's change is applied
+	await p1.idle();
+	await sleep(300);
+	assert.ok(p1.ctx.reloads > 0, 'the page reloads');
+	assert.equal(kv1.log.filter((x) => x.startsWith('delete ')).length, 0, 'and deleted nothing first');
+});
